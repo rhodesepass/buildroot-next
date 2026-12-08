@@ -1,0 +1,67 @@
+// SPDX-License-Identifier: (GPL-2.0+ OR MIT)
+/dts-v1/;
+
+#include "epass-next.dtsi"
+
+/ {
+	model = "Arknights ePass Next R0.5 (D1s)";
+
+	keys {
+		compatible = "gpio-keys";
+
+		power {
+			label = "Power";
+			linux,code = <KEY_0>;
+			gpios = <&pio 6 7 (GPIO_ACTIVE_LOW | GPIO_PULL_UP)>;
+			debounce-interval = <20>;
+		};
+	};
+
+	backlight: backlight {
+		compatible = "pwm-backlight";
+		pwms = <&pwm 5 50000 0>;
+		brightness-levels = <0 4 8 16 32 64 128 196 220 255>;
+		default-brightness-level = <5>;
+		power-supply = <&reg_vcc3v3>;
+	};
+};
+
+&dsi {
+	panel: panel@0 {
+		reg = <0>;
+		reset-gpios = <&pio 6 12 GPIO_ACTIVE_LOW>;
+		iovcc-supply = <&reg_vcc3v3>;
+		vcc-supply = <&reg_vcc3v3>;
+	};
+};
+
+&spi0 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&spi0_pins>;
+	status = "okay";
+
+	bmc@0 {
+		compatible = "epass,bmc";
+		reg = <0>;
+		spi-max-frequency = <6000000>;
+	};
+};
+
+&pio {
+	key_fpc_irq_pin: key-fpc-irq-pin {
+		pins = "PG5";
+		function = "gpio_in";
+		bias-pull-up;
+	};
+};
+
+&i2c2 {
+	touch-slider@2a {
+		compatible = "epass,ch32-touch-slider";
+		reg = <0x2a>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&key_fpc_irq_pin>;
+		interrupt-parent = <&pio>;
+		interrupts = <6 5 IRQ_TYPE_LEVEL_LOW>;
+	};
+};

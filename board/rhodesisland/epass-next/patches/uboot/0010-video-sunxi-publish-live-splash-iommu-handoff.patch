@@ -1,0 +1,167 @@
+From: ePass maintainers
+Subject: [PATCH] video: sunxi: publish the live ePass splash IOMMU handoff
+
+Keep the firmware scanout range reserved and ask Linux to identity-map it
+before enabling mixer translation. Publish live ownership only after the
+framebuffer description, reservation and mapping are ready.
+
+--- a/drivers/video/sunxi/srgn_splash.c
++++ b/drivers/video/sunxi/srgn_splash.c
+@@ -10,13 +10,10 @@
+  *
+  * then scans a caller-provided RGB565 framebuffer until Linux DRM takeover and
+  * describes it to the kernel as a standard /chosen simple-framebuffer
+- * node plus a /reserved-memory carveout. The native D1 DRM components stop
+- * firmware DMA before removing simpledrm and reset the DSI host before
+- * starting their own scanout.
+- * The carveout deliberately has no "no-map": the pages keep their
+- * struct page and linear mapping, so the srgn,free-on-takeover hook in
+- * simpledrm can hand them back to the page allocator once the takeover
+- * happens (with no-map they would be unmapped and lost for good).
++ * node plus a /reserved-memory carveout. Linux identity-maps that carveout
++ * before enabling IOMMU translation for mixer0. Native DRM adopts the live
++ * display and replaces the firmware layer at its first visible commit.
++ * The carveout stays reserved while the direct mapping is installed.
+  *
+  * Panel parameters (timing, lane count, DCS init sequence, reset GPIO)
+  * are read from the merged control FDT so screen variants stay a device
+@@ -1040,38 +1037,44 @@
+ 
+ static int splash_fdt_setup(void *fdt, struct splash_panel *p, ulong fb)
+ {
+-	/* whole pages, so the kernel can free the carveout page by page */
+ 	u32 size = ALIGN(p->hact * p->vact * 2, 4096);
++	fdt64_t premap[] = { cpu_to_fdt64(fb), cpu_to_fdt64(size) };
++	fdt32_t reg[] = { cpu_to_fdt32(fb), cpu_to_fdt32(size) };
+ 	char name[48];
+-	int node, chosen, resv, ret;
++	int node, chosen, resv, mixer, ret;
++
++	mixer = fdt_path_offset(fdt, "/soc/mixer@5100000");
++	if (mixer < 0)
++		return mixer;
++	if (!fdt_getprop(fdt, mixer, "iommus", NULL))
++		return -FDT_ERR_NOTFOUND;
+ 
+ 	ret = fdt_increase_size(fdt, 512);
+ 	if (ret)
+ 		return ret;
+ 
+-	/*
+-	 * /reserved-memory/splash-fb@...: keep the allocator off the fb.
+-	 * No "no-map" on purpose -- see the header comment; the kernel
+-	 * frees these pages after the sun4i-drm takeover.
+-	 */
+ 	resv = fdt_path_offset(fdt, "/reserved-memory");
+ 	if (resv < 0) {
+ 		resv = fdt_add_subnode(fdt, 0, "reserved-memory");
+ 		if (resv < 0)
+ 			return resv;
+-		fdt_setprop_u32(fdt, resv, "#address-cells", 1);
+-		fdt_setprop_u32(fdt, resv, "#size-cells", 1);
+-		fdt_setprop_empty(fdt, resv, "ranges");
++		ret = fdt_setprop_u32(fdt, resv, "#address-cells", 1);
++		if (ret)
++			return ret;
++		ret = fdt_setprop_u32(fdt, resv, "#size-cells", 1);
++		if (ret)
++			return ret;
++		ret = fdt_setprop_empty(fdt, resv, "ranges");
++		if (ret)
++			return ret;
+ 	}
+ 	snprintf(name, sizeof(name), "splash-fb@%lx", fb);
+ 	node = fdt_add_subnode(fdt, resv, name);
+ 	if (node < 0)
+ 		return node;
+-	{
+-		fdt32_t reg[2] = { cpu_to_fdt32(fb), cpu_to_fdt32(size) };
+-
+-		fdt_setprop(fdt, node, "reg", reg, sizeof(reg));
+-	}
++	ret = fdt_setprop(fdt, node, "reg", reg, sizeof(reg));
++	if (ret)
++		return ret;
+ 
+ 	/* /chosen/framebuffer@...: what simpledrm binds against */
+ 	chosen = fdt_path_offset(fdt, "/chosen");
+@@ -1094,22 +1097,24 @@
+ 	node = fdt_add_subnode(fdt, chosen, name);
+ 	if (node < 0)
+ 		return node;
+-	fdt_setprop_string(fdt, node, "compatible", "simple-framebuffer");
+-	{
+-		fdt32_t reg[2] = { cpu_to_fdt32(fb), cpu_to_fdt32(size) };
+-
+-		fdt_setprop(fdt, node, "reg", reg, sizeof(reg));
+-	}
+-	fdt_setprop_u32(fdt, node, "width", p->hact);
+-	fdt_setprop_u32(fdt, node, "height", p->vact);
+-	fdt_setprop_u32(fdt, node, "stride", p->hact * 2);
+-	fdt_setprop_string(fdt, node, "format", "r5g6b5");
+-	/*
+-	 * The takeover hook: tells our simpledrm patch that when the real
+-	 * DRM driver evicts it, the fb pages should go back to the page
+-	 * allocator instead of staying reserved forever.
+-	 */
+-	fdt_setprop_empty(fdt, node, "srgn,free-on-takeover");
++	ret = fdt_setprop_string(fdt, node, "compatible", "simple-framebuffer");
++	if (ret)
++		return ret;
++	ret = fdt_setprop(fdt, node, "reg", reg, sizeof(reg));
++	if (ret)
++		return ret;
++	ret = fdt_setprop_u32(fdt, node, "width", p->hact);
++	if (ret)
++		return ret;
++	ret = fdt_setprop_u32(fdt, node, "height", p->vact);
++	if (ret)
++		return ret;
++	ret = fdt_setprop_u32(fdt, node, "stride", p->hact * 2);
++	if (ret)
++		return ret;
++	ret = fdt_setprop_string(fdt, node, "format", "r5g6b5");
++	if (ret)
++		return ret;
+ 
+ 	/* keep bootm's fdt/initrd placement away from the framebuffer */
+ 	{
+@@ -1121,7 +1126,17 @@
+ 			return ret;
+ 	}
+ 
+-	return 0;
++	mixer = fdt_path_offset(fdt, "/soc/mixer@5100000");
++	if (mixer < 0)
++		return mixer;
++	ret = fdt_setprop(fdt, mixer, "sunxi-iova-premap", premap, sizeof(premap));
++	if (ret)
++		return ret;
++
++	chosen = fdt_path_offset(fdt, "/chosen");
++	if (chosen < 0)
++		return chosen;
++	return fdt_setprop_empty(fdt, chosen, "srgn,keep-boot-display");
+ }
+ 
+ /* ---- command ------------------------------------------------------------ */
+@@ -1171,15 +1186,15 @@
+ 	udelay(1000);
+ 	dsi_start(DSI_START_HSD);
+ 
+-	/* give the pipeline a frame before unblanking the backlight */
+-	mdelay(25);
+-	splash_backlight_on(&panel);
+-
+ 	if (splash_fdt_setup(fdt, &panel, fb)) {
+ 		printf("srgn_splash: fdt handover failed\n");
+ 		splash_quiesce_devices();
+ 		return CMD_RET_FAILURE;
+ 	}
++
++	/* Give the pipeline a frame before unblanking the backlight. */
++	mdelay(25);
++	splash_backlight_on(&panel);
+ 
+ 	env_set("splash_active", "1");
+ 	splash_fb = (u16 *)fb;

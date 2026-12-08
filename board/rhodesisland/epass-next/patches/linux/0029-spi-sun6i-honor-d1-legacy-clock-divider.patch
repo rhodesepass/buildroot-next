@@ -1,0 +1,27 @@
+From: ePass contributors <epass@localhost>
+Subject: [PATCH] spi: sun6i: program the legacy clock divider on D1
+
+Upstream: Pending [D1s SPI0 divider verified on ePass n0.4]
+Signed-off-by: ePass contributors <epass@localhost>
+---
+--- a/drivers/spi/spi-sun6i.c
++++ b/drivers/spi/spi-sun6i.c
+@@ -1125,10 +1125,18 @@
+ 	.mode_bits	= SPI_RX_DUAL | SPI_TX_DUAL | SPI_RX_QUAD | SPI_TX_QUAD,
+ };
+ 
++/* D1 retains the legacy divider even though R329 is its DT fallback. */
++static const struct sun6i_spi_cfg sun20i_d1_spi_cfg = {
++	.fifo_depth	= SUN8I_FIFO_DEPTH,
++	.has_clk_ctl	= true,
++	.mode_bits	= SPI_RX_DUAL | SPI_TX_DUAL | SPI_RX_QUAD | SPI_TX_QUAD,
++};
++
+ static const struct of_device_id sun6i_spi_match[] = {
+ 	{ .compatible = "allwinner,sun6i-a31-spi", .data = &sun6i_a31_spi_cfg },
+ 	{ .compatible = "allwinner,sun8i-h3-spi",  .data = &sun8i_h3_spi_cfg },
+ 	{ .compatible = "allwinner,sun50i-r329-spi", .data = &sun50i_r329_spi_cfg },
++	{ .compatible = "allwinner,sun20i-d1-spi", .data = &sun20i_d1_spi_cfg },
+ 	/*
+ 	 * A523's SPI controller has a combined RX buffer + FIFO counter
+ 	 * at offset 0x400, instead of split buffer count in FIFO status

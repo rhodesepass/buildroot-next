@@ -1,0 +1,1 @@
+SUBSYSTEM=="usb", ATTR{idVendor}=="1a86", ATTR{idProduct}=="8010", ATTR{serial}=="D1S-C3-0001", TAG+="uaccess"

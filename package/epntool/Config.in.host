@@ -1,0 +1,13 @@
+config BR2_PACKAGE_HOST_EPNTOOL
+	bool "host epntool"
+	depends on BR2_HOSTARCH = "x86_64"
+	select BR2_PACKAGE_HOST_PYTHON3
+	select BR2_PACKAGE_HOST_PYTHON3_SSL
+	select BR2_PACKAGE_HOST_ENVIRONMENT_SETUP
+	select BR2_PACKAGE_HOST_USB_AIO_HANDLER
+	help
+	  ePass USB flashing, BLE/Wi-Fi OTA and split BLE monitor.
+	  Installs epntool into the SDK bin directory with a private,
+	  hash-locked Python environment for BLE and esptool.
+	  Runtime requires BlueZ, tmux and xfel. USB touch flashing uses the
+	  bundled WCH OpenOCD and the bridge for the corresponding board revision.

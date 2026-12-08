@@ -1,0 +1,6 @@
+config BR2_PACKAGE_UOPBRIDGE
+	bool "uopbridge"
+	depends on BR2_riscv && BR2_RISCV_64
+	help
+	  Build the R0.5 D1s USB bridge and bare-metal display rescue image.
+	  Install both images under images/uopbridge.

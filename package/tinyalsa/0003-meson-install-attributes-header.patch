@@ -1,0 +1,22 @@
+From: ePass maintainers <epass@localhost>
+Subject: [PATCH] meson: install the public attributes header
+
+pcm.h includes tinyalsa/attributes.h. Install it so consumers can compile
+against the Meson-installed headers.
+
+Upstream: Not submitted
+Signed-off-by: ePass maintainers <epass@localhost>
+---
+ include/tinyalsa/meson.build | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/include/tinyalsa/meson.build b/include/tinyalsa/meson.build
+--- a/include/tinyalsa/meson.build
++++ b/include/tinyalsa/meson.build
+@@ -1,5 +1,6 @@
+ tinyalsa_headers = [
+   'asoundlib.h',
++  'attributes.h',
+   'interval.h',
+   'limits.h',
+   'mixer.h',

@@ -1,0 +1,138 @@
+Subject: [PATCH] draw/sw: accelerate uniform ARGB8888 blends on the C906
+
+Use the T-Head vector intrinsics to blend runs of equal colours once
+and to handle transparent or two-colour image spans on a uniform
+background. Reuse the existing scalar alpha arithmetic for all mixed
+values. This targets the Allwinner D1s and its RVV 0.7.1 implementation.
+
+Upstream: Not submitted [D1s/XTheadVector optimization]
+---
+diff --git a/src/draw/sw/blend/lv_draw_sw_blend_to_argb8888.c b/src/draw/sw/blend/lv_draw_sw_blend_to_argb8888.c
+--- a/src/draw/sw/blend/lv_draw_sw_blend_to_argb8888.c
++++ b/src/draw/sw/blend/lv_draw_sw_blend_to_argb8888.c
+@@ -24,6 +24,11 @@
+     #include "helium/lv_blend_helium.h"
+ #elif LV_USE_DRAW_SW_ASM == LV_DRAW_SW_ASM_CUSTOM
+     #include LV_DRAW_SW_ASM_CUSTOM_INCLUDE
++#elif LV_USE_DRAW_SW_ASM == LV_DRAW_SW_ASM_NONE && defined(__riscv_xtheadvector) && defined(__has_include)
++    #if __has_include(<riscv_th_vector.h>)
++        #include <riscv_th_vector.h>
++        #define LV_DRAW_SW_C906_ARGB8888 1
++    #endif
+ #endif
+ 
+ /*********************
+@@ -86,6 +91,13 @@
+ 
+ static void lv_color_mix_with_alpha_cache_init(lv_color_mix_alpha_cache_t * cache);
+ 
++#ifdef LV_DRAW_SW_C906_ARGB8888
++    static lv_result_t c906_blend_fill(lv_draw_sw_blend_fill_dsc_t * dsc);
++    static lv_result_t c906_blend_image(lv_draw_sw_blend_image_dsc_t * dsc);
++    #define LV_DRAW_SW_COLOR_BLEND_TO_ARGB8888_WITH_OPA(dsc) c906_blend_fill(dsc)
++    #define LV_DRAW_SW_ARGB8888_BLEND_NORMAL_TO_ARGB8888(dsc) c906_blend_image(dsc)
++#endif
++
+ static inline void /* LV_ATTRIBUTE_FAST_MEM */ blend_non_normal_pixel(lv_color32_t * dest, lv_color32_t src,
+                                                                       lv_blend_mode_t mode, lv_color_mix_alpha_cache_t * cache);
+ 
+@@ -1305,6 +1317,99 @@
+     cache->ratio_saved = 255;
+ }
+ 
++#ifdef LV_DRAW_SW_C906_ARGB8888
++
++static inline uint32_t c906_color_word(lv_color32_t color)
++{
++    uint32_t word;
++    __builtin_memcpy(&word, &color, sizeof(word));
++    return word;
++}
++
++static lv_result_t c906_blend_fill(lv_draw_sw_blend_fill_dsc_t * dsc)
++{
++    if(dsc->dest_w < 8 || (((uintptr_t)dsc->dest_buf | dsc->dest_stride) & 3)) return LV_RESULT_INVALID;
++
++    lv_color32_t fg = lv_color_to_32(dsc->color, dsc->opa);
++    lv_color_mix_alpha_cache_t cache;
++    lv_color_mix_with_alpha_cache_init(&cache);
++    for(int32_t y = 0; y < dsc->dest_h; y++) {
++        lv_color32_t * row = (lv_color32_t *)((uint8_t *)dsc->dest_buf + (size_t)y * dsc->dest_stride);
++        for(int32_t x = 0; x < dsc->dest_w;) {
++            size_t vl = __riscv_vsetvl_e32m8(dsc->dest_w - x);
++            uint32_t * pixels = (uint32_t *)(row + x);
++            vuint32m8_t bg = __riscv_vle32_v_u32m8(pixels, vl);
++            vbool4_t different = __riscv_vmsne_vx_u32m8_b4(bg, c906_color_word(row[x]), vl);
++            long first = __riscv_vfirst_m_b4(different, vl);
++            size_t prefix = first < 0 ? vl : (size_t)first;
++            if(prefix >= 8 || prefix == vl) {
++                lv_color32_t result = lv_color_32_32_mix(fg, row[x], &cache);
++                vuint32m8_t fill = __riscv_vmv_v_x_u32m8(c906_color_word(result), prefix);
++                __riscv_vse32_v_u32m8(pixels, fill, prefix);
++                x += (int32_t)prefix;
++            }
++            else {
++                for(size_t i = 0; i < vl; i++) row[x + i] = lv_color_32_32_mix(fg, row[x + i], &cache);
++                x += (int32_t)vl;
++            }
++        }
++    }
++    return LV_RESULT_OK;
++}
++
++static lv_result_t c906_blend_image(lv_draw_sw_blend_image_dsc_t * dsc)
++{
++    uintptr_t src = (uintptr_t)dsc->src_buf, dst = (uintptr_t)dsc->dest_buf;
++    if(dsc->dest_w < 8 || dsc->dest_h < 1 || dsc->src_stride <= 0 || dsc->dest_stride <= 0 ||
++       ((src | dst | dsc->src_stride | dsc->dest_stride) & 3)) return LV_RESULT_INVALID;
++    size_t row_bytes = (size_t)dsc->dest_w * sizeof(lv_color32_t);
++    size_t src_bytes = (size_t)(dsc->dest_h - 1) * dsc->src_stride + row_bytes;
++    size_t dst_bytes = (size_t)(dsc->dest_h - 1) * dsc->dest_stride + row_bytes;
++    if(src < dst + dst_bytes && dst < src + src_bytes) return LV_RESULT_INVALID;
++
++    lv_color_mix_alpha_cache_t cache;
++    lv_color_mix_with_alpha_cache_init(&cache);
++    for(int32_t y = 0; y < dsc->dest_h; y++) {
++        const lv_color32_t * in = (const lv_color32_t *)(src + (size_t)y * dsc->src_stride);
++        lv_color32_t * out = (lv_color32_t *)(dst + (size_t)y * dsc->dest_stride);
++        for(int32_t x = 0; x < dsc->dest_w;) {
++            size_t vl = __riscv_vsetvl_e32m8(dsc->dest_w - x);
++            uint32_t * dest = (uint32_t *)(out + x);
++            vuint32m8_t fg = __riscv_vle32_v_u32m8((const uint32_t *)(in + x), vl);
++            vuint32m8_t bg = __riscv_vle32_v_u32m8(dest, vl);
++            vbool4_t ink = __riscv_vmsne_vx_u32m8_b4(fg, 0, vl);
++            long first = __riscv_vfirst_m_b4(ink, vl);
++            if(first < 0) {
++                /* The scalar mixer keeps the source's hidden RGB when both alphas are near zero. */
++                vbool4_t copy = __riscv_vmsleu_vx_u32m8_b4(bg, (LV_OPA_MIN << 24) | 0xffffffu, vl);
++                __riscv_vse32_v_u32m8_m(copy, dest, fg, vl);
++            }
++            else {
++                lv_color32_t ink_color = in[x + first], background = out[x];
++                vbool4_t other_ink = __riscv_vmsne_vx_u32m8_b4(fg, c906_color_word(ink_color), vl);
++                vbool4_t other_bg = __riscv_vmsne_vx_u32m8_b4(bg, c906_color_word(background), vl);
++                vbool4_t different = __riscv_vmor_mm_b4(other_bg, __riscv_vmand_mm_b4(ink, other_ink, vl), vl);
++                if(__riscv_vfirst_m_b4(different, vl) < 0) {
++                    /* Two-colour artwork needs at most two scalar blends per uniform background. */
++                    lv_color32_t transparent = {0};
++                    lv_color32_t under = lv_color_32_32_mix(transparent, background, &cache);
++                    lv_color32_t over = lv_color_32_32_mix(ink_color, background, &cache);
++                    vuint32m8_t pair = __riscv_vmv_v_x_u32m8(c906_color_word(under), vl);
++                    pair = __riscv_vmerge_vxm_u32m8(pair, c906_color_word(over), ink, vl);
++                    __riscv_vse32_v_u32m8(dest, pair, vl);
++                }
++                else {
++                    for(size_t i = 0; i < vl; i++) out[x + i] = lv_color_32_32_mix(in[x + i], out[x + i], &cache);
++                }
++            }
++            x += (int32_t)vl;
++        }
++    }
++    return LV_RESULT_OK;
++}
++
++#endif
++
+ #if LV_DRAW_SW_SUPPORT_I1
+ 
+ static inline uint8_t LV_ATTRIBUTE_FAST_MEM get_bit(const uint8_t * buf, int32_t bit_idx)

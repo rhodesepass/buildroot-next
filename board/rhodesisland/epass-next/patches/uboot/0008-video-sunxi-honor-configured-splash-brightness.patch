@@ -1,0 +1,71 @@
+From: shirogane <artoriapendragon123@gmail.com>
+Subject: [PATCH] video: sunxi: honor configured splash brightness
+
+Use the same brightness table and default index as Linux instead of enabling
+the backlight at full duty during every splash. Reject invalid table settings
+before enabling the display.
+
+--- a/drivers/video/sunxi/srgn_splash.c
++++ b/drivers/video/sunxi/srgn_splash.c
+@@ -291,6 +291,7 @@
+ 	/* backlight PWM channel + period */
+ 	int pwm_ch;
+ 	u32 pwm_period_ns;
++	u32 pwm_level, pwm_max;
+ };
+ 
+ static bool splash_hw_owned;
+@@ -379,9 +380,9 @@
+ 
+ static int splash_parse_fdt(void *fdt, struct splash_panel *p)
+ {
+-	const fdt32_t *prop;
++	const fdt32_t *prop, *levels;
+ 	const u8 *seq;
+-	int node, len, depth = 0;
++	int node, len, count, depth = 0;
+ 
+ 	/* the panel node is whichever one the screen overlay tagged */
+ 	for (node = fdt_next_node(fdt, 0, &depth); node >= 0;
+@@ -436,6 +437,18 @@
+ 		if (prop && len >= 3 * (int)sizeof(fdt32_t)) {
+ 			p->pwm_ch = fdt32_to_cpu(prop[1]);
+ 			p->pwm_period_ns = fdt32_to_cpu(prop[2]);
++			prop = fdt_getprop(fdt, node, "brightness-levels", &len);
++			if (!prop || len < 4 || len % 4)
++				return -1;
++			p->pwm_max = fdt32_to_cpu(prop[len / 4 - 1]);
++			levels = prop;
++			count = len / 4;
++			prop = fdt_getprop(fdt, node, "default-brightness-level", &len);
++			if (!prop || len != 4 || fdt32_to_cpu(*prop) >= count)
++				return -1;
++			p->pwm_level = fdt32_to_cpu(levels[fdt32_to_cpu(*prop)]);
++			if (!p->pwm_max || p->pwm_level > p->pwm_max)
++				return -1;
+ 		}
+ 	}
+ 
+@@ -931,7 +944,7 @@
+ static void splash_backlight_on(struct splash_panel *p)
+ {
+ 	void __iomem *b = D1_PWM_BASE;
+-	u32 cycles;
++	u32 cycles, duty;
+ 
+ 	if (p->pwm_ch < 0)
+ 		return;
+@@ -942,11 +955,12 @@
+ 	cycles = p->pwm_period_ns / 42;
+ 	if (!cycles)
+ 		cycles = 1;
++	duty = (u64)cycles * p->pwm_level / p->pwm_max;
+ 
+ 	writel(0, b + PWM_CLK_CFG(p->pwm_ch / 2));	/* HOSC, div 1 */
+ 	setbits_le32(b + PWM_CLK_GATE, BIT(p->pwm_ch));
+ 	writel(PWM_CTL_ACT_STA, b + PWM_CTL(p->pwm_ch));
+-	writel((cycles - 1) << 16 | cycles, b + PWM_PERIOD(p->pwm_ch));
++	writel((cycles - 1) << 16 | duty, b + PWM_PERIOD(p->pwm_ch));
+ 	setbits_le32(b + PWM_ENABLE, BIT(p->pwm_ch));
+ }
+ 

@@ -1,0 +1,350 @@
+Subject: [PATCH] riscv: ePass R0.5: recover CH32 touch firmware before boot
+
+---
+--- a/board/sunxi/ch32_swio.c
++++ b/board/sunxi/ch32_swio.c
+@@ -29,20 +29,22 @@
+ #include <asm/io.h>
+ #include <asm/system.h>
+ 
++#define PG_CFG0 0x02000120UL
+ #define PG_CFG1 0x02000124UL
+ #define PG_DATA 0x02000130UL
+ #define PG_PULL 0x02000144UL
+ #define SWIO (1U << 13)
+-#define RST (1U << 15)
+-#define PIN_CFG ((15U << 20) | (15U << 28))
+-#define PIN_PULL ((3U << 26) | (3U << 30))
++#define RST (1U << 6)
++#define SWIO_CFG (15U << 20)
++#define RST_CFG (15U << 24)
++#define PIN_PULL ((3U << 26) | (3U << 12))
+ #define FLASH_BASE 0x08000000U
+ #define FLASH_REG 0x40022000U
+ #define PAGE_SIZE 256U
+ #define TRY(expr) do { int err_ = (expr); if (err_) return err_; } while (0)
+ 
+ static u32 frame_low, frame_high, frame_input, frame_output;
+-static u32 saved_cfg, saved_data, saved_pull;
++static u32 saved_cfg, saved_rst_cfg, saved_data, saved_pull;
+ static unsigned long saved_irq;
+ 
+ static inline u64 ticks(void)
+@@ -84,7 +86,8 @@
+ 
+ static void release(void)
+ {
+-	clrbits_le32((void *)PG_CFG1, PIN_CFG);
++	clrbits_le32((void *)PG_CFG1, SWIO_CFG);
++	clrbits_le32((void *)PG_CFG0, RST_CFG);
+ 	clrbits_le32((void *)PG_PULL, PIN_PULL);
+ }
+ 
+@@ -92,9 +95,9 @@
+ {
+ 	release();
+ 	clrbits_le32((void *)PG_DATA, RST);
+-	setbits_le32((void *)PG_CFG1, 1U << 28);
++	setbits_le32((void *)PG_CFG0, 1U << 24);
+ 	udelay(1000);
+-	clrbits_le32((void *)PG_CFG1, 15U << 28);
++	clrbits_le32((void *)PG_CFG0, RST_CFG);
+ }
+ 
+ static void send_bit(bool bit)
+@@ -231,6 +234,7 @@
+ 	/* RISC-V disable_interrupts() is a stub; save the actual S-mode CSR. */
+ 	local_irq_save(saved_irq);
+ 	saved_cfg = readl((void *)PG_CFG1);
++	saved_rst_cfg = readl((void *)PG_CFG0);
+ 	saved_data = readl((void *)PG_DATA);
+ 	saved_pull = readl((void *)PG_PULL);
+ }
+@@ -244,7 +248,7 @@
+ 	 */
+ 	release();
+ 	clrbits_le32((void *)PG_DATA, RST);
+-	setbits_le32((void *)PG_CFG1, 1U << 28);
++	setbits_le32((void *)PG_CFG0, 1U << 24);
+ 	udelay(1000);
+ 	reset_ret = dmi_write(0x10, 0x80000003);
+ 	resume_ret = dmi_write(0x10, 0x40000001);
+@@ -252,7 +256,8 @@
+ 	release();
+ 	clrsetbits_le32((void *)PG_DATA, SWIO | RST, saved_data & (SWIO | RST));
+ 	clrsetbits_le32((void *)PG_PULL, PIN_PULL, saved_pull & PIN_PULL);
+-	clrsetbits_le32((void *)PG_CFG1, PIN_CFG, saved_cfg & PIN_CFG);
++	clrsetbits_le32((void *)PG_CFG1, SWIO_CFG, saved_cfg & SWIO_CFG);
++	clrsetbits_le32((void *)PG_CFG0, RST_CFG, saved_rst_cfg & RST_CFG);
+ 	local_irq_restore(saved_irq);
+ 	if (reset_ret || resume_ret)
+ 		printf("CH32: debug reset/resume failed; target restart unconfirmed\n");
+--- a/cmd/Kconfig
++++ b/cmd/Kconfig
+@@ -2,7 +2,7 @@
+ 	bool "D1 CH32V006 touch-controller SWIO programmer"
+ 	depends on TARGET_SUN20I_D1 && RISCV
+ 	help
+-	  Program the CH32V006 main flash through PG13 SWIO and PG15 reset.
++	  Program the CH32V006 main flash through PG13 SWIO and PG6 reset.
+ 	  Uses the fixed 24 MHz D1 timebase. Option bytes are never modified.
+ 
+ menuconfig CMDLINE
+--- a/cmd/ch32.c
++++ b/cmd/ch32.c
+@@ -1,9 +1,105 @@
+ // SPDX-License-Identifier: MIT
+ #include <ch32_swio.h>
+ #include <command.h>
++#include <dm.h>
++#include <i2c.h>
++#include <image.h>
+ #include <mapmem.h>
++#include <srgn_splash.h>
++#include <asm/unaligned.h>
++#include <linux/delay.h>
++#include <linux/libfdt.h>
+ #include <linux/string.h>
+ #include <vsprintf.h>
++
++/* tp_fw links the register contents at the very end of its raw image. */
++#define VERSION_REG 0x90
++#define VERSION_SIZE 12
++
++static int decode_version(const u8 *record, u32 *version)
++{
++	if (memcmp(record, "TKV1", 4) || memcmp(record + 8, "FR4", 4))
++		return -EBADMSG;
++	*version = get_unaligned_le32(record + 4);
++	return *version && *version != U32_MAX ? 0 : -EBADMSG;
++}
++
++static int read_version(u32 *version)
++{
++	struct udevice *bus, *chip;
++	u8 record[VERSION_SIZE];
++	int i, ret;
++
++	ret = uclass_get_device_by_seq(UCLASS_I2C, 2, &bus);
++	if (ret)
++		return ret;
++	ret = i2c_get_chip(bus, 0x2a, 1, &chip);
++	if (ret)
++		return ret;
++	for (i = 0; i < 3; i++) {
++		if (i)
++			mdelay(20);
++		ret = dm_i2c_read(chip, VERSION_REG, record, sizeof(record));
++		if (!ret)
++			return decode_version(record, version);
++	}
++	return ret;
++}
++
++static void touch_status(const char *message)
++{
++	puts(message);
++	putc('\n');
++	srgn_splash_status(message);
++}
++
++static int bootcheck(const void *fit)
++{
++	const u8 *image;
++	u32 target, current;
++	int node, len, ret;
++	const char *error = "Touch firmware image invalid";
++
++	if (fdt_check_header(fit))
++		goto failed;
++	node = fit_image_get_node(fit, "touch-fr4");
++	if (node < 0 || fdt_subnode_offset(fit, node, "hash") < 0)
++		goto failed;
++	image = fdt_getprop(fit, node, "data", &len);
++	if (!image || len <= VERSION_SIZE || len > CH32_SWIO_FLASH_SIZE ||
++	    (len & 3) || !fit_image_verify(fit, node) ||
++	    decode_version(image + len - VERSION_SIZE, &target))
++		goto failed;
++
++	ret = read_version(&current);
++	if (!ret) {
++		printf("Touch firmware %u, APP %u\n", current, target);
++		if (current >= target)
++			return CMD_RET_SUCCESS;
++	} else {
++		printf("Touch version unavailable (%d), APP %u\n", ret, target);
++	}
++	touch_status(ret ? "Recovering touch firmware..." : "Updating touch firmware...");
++	ret = ch32_swio_flash(image, len);
++	if (ret) {
++		printf("Touch SWIO returned %d\n", ret);
++		error = ret == -ENODEV || ret == -ETIMEDOUT ?
++			"Touch SWIO not responding" : "Touch SWIO programming failed";
++		goto failed;
++	}
++	mdelay(20);
++	if (read_version(&current) || current != target) {
++		error = "Touch firmware restart check failed";
++		goto failed;
++	}
++	touch_status("Touch firmware updated");
++	return CMD_RET_SUCCESS;
++
++failed:
++	touch_status(error);
++	mdelay(5000);
++	return CMD_RET_FAILURE;
++}
+ 
+ static int do_ch32(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
+ {
+@@ -11,7 +107,14 @@
+ 	void *data;
+ 	int ret;
+ 
+-	if (argc == 2 && !strcmp(argv[1], "info")) {
++	if (argc == 3 && !strcmp(argv[1], "bootcheck")) {
++		if (strict_strtoul(argv[2], 16, &addr) || !addr)
++			return CMD_RET_USAGE;
++		data = map_sysmem(addr, 0);
++		ret = bootcheck(data);
++		unmap_sysmem(data);
++		return ret;
++	} else if (argc == 2 && !strcmp(argv[1], "info")) {
+ 		ret = ch32_swio_probe();
+ 	} else if (argc == 4 && (!strcmp(argv[1], "read") ||
+ 				 !strcmp(argv[1], "write"))) {
+@@ -37,6 +140,7 @@
+ 
+ U_BOOT_CMD(ch32, 4, 0, do_ch32, "CH32V006 touch-controller programmer",
+ 	"info\n"
++	"ch32 bootcheck <APP FIT address>\n"
+ 	"ch32 read <RAM-address> <length>\n"
+ 	"ch32 write <RAM-address> <length>\n"
+ 	"  Main flash starts at 08000000; maximum length f800; values are hex.\n"
+--- a/configs/epass_next_defconfig
++++ b/configs/epass_next_defconfig
+@@ -118,6 +118,8 @@
+ CONFIG_MSTMCHK_ADDR=0x40100000
+ CONFIG_BMC_OTA=y
+ CONFIG_CMD_CH32=y
++CONFIG_DM_I2C_GPIO=y
++# CONFIG_SPL_DM_I2C_GPIO is not set
+ CONFIG_SPL_BMC_OTA=y
+ 
+ # imxtract pulls a named image out of a FIT; fdt apply layers the screen and
+--- a/drivers/i2c/i2c-gpio.c
++++ b/drivers/i2c/i2c-gpio.c
+@@ -30,6 +30,7 @@
+ 	  * which is 1/4 of I2C speed clock period.
+ 	 */
+ 	int udelay;
++	uint stretch_timeout_us;
+ 	 /* sda, scl */
+ 	struct gpio_desc gpios[PIN_COUNT];
+ 
+@@ -60,11 +61,11 @@
+ static void i2c_gpio_scl_set(struct i2c_gpio_bus *bus, int bit)
+ {
+ 	struct gpio_desc *scl = &bus->gpios[PIN_SCL];
+-	int count = 0;
++	uint count = 0;
+ 
+ 	if (bit) {
+ 		dm_gpio_clrset_flags(scl, GPIOD_MASK_DIR, GPIOD_IS_IN);
+-		while (!dm_gpio_get_value(scl) && count++ < 100000)
++		while (!dm_gpio_get_value(scl) && count++ < bus->stretch_timeout_us)
+ 			udelay(1);
+ 
+ 		if (!dm_gpio_get_value(scl))
+@@ -355,6 +356,7 @@
+ 
+ 	bus->udelay = dev_read_u32_default(dev, "i2c-gpio,delay-us",
+ 					   DEFAULT_UDELAY);
++	bus->stretch_timeout_us = dev_read_u32_default(dev, "i2c-gpio,timeout-ms", 100) * 1000;
+ 
+ 	if (dev_read_bool(dev, "i2c-gpio,sda-output-only"))
+ 		bus->get_sda = NULL;
+--- a/drivers/video/sunxi/srgn_splash.c
++++ b/drivers/video/sunxi/srgn_splash.c
+@@ -33,6 +33,8 @@
+ #include <fdt_support.h>
+ #include <init.h>
+ #include <lmb.h>
++#include <srgn_splash.h>
++#include <video_font_8x16.h>
+ #include <linux/delay.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+@@ -295,6 +297,39 @@
+ };
+ 
+ static bool splash_hw_owned;
++static u16 *splash_fb;
++static u32 splash_width, splash_height;
++
++/* 8x16 bitmap, nearest-neighbor scaled. 3x clips the longest line on 720. */
++#define STATUS_SCALE 2
++#define STATUS_GW (8 * STATUS_SCALE)
++#define STATUS_GH (16 * STATUS_SCALE)
++
++void srgn_splash_status(const char *message)
++{
++	u32 x, y, len = strlen(message);
++	u16 *strip;
++
++	if (!splash_fb || !splash_hw_owned || splash_height < STATUS_GH)
++		return;
++	strip = splash_fb + (splash_height - STATUS_GH) * splash_width;
++	len = min(len, splash_width / STATUS_GW);
++	for (y = 0; y < STATUS_GH; y++) {
++		u16 *row = strip + y * splash_width;
++		u32 left = (splash_width - len * STATUS_GW) / 2;
++
++		memset(row, 0, splash_width * sizeof(*row));
++		for (x = 0; x < len * STATUS_GW; x++) {
++			u8 ch = message[x / STATUS_GW];
++
++			if (video_fontdata_8x16[ch * 16 + y / STATUS_SCALE] &
++			    (0x80 >> ((x / STATUS_SCALE) % 8)))
++				row[left + x] = 0xffff;
++		}
++	}
++	flush_dcache_range((ulong)strip,
++			   (ulong)(strip + STATUS_GH * splash_width));
++}
+ 
+ static void reg_setclr(void __iomem *addr, u32 set, u32 clr)
+ {
+@@ -999,6 +1034,7 @@
+ 	readl(D1_CCU_BASE + CCU_DSI_BGR);
+ 	udelay(1);
+ 	splash_hw_owned = false;
++	splash_fb = NULL;
+ }
+ 
+ 
+@@ -1146,6 +1182,9 @@
+ 	}
+ 
+ 	env_set("splash_active", "1");
++	splash_fb = (u16 *)fb;
++	splash_width = panel.hact;
++	splash_height = panel.vact;
+ 	printf("srgn_splash: %ux%u up, fb at 0x%lx\n",
+ 	       panel.hact, panel.vact, fb);
+ 
+--- /dev/null
++++ b/include/srgn_splash.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++#ifndef __SRGN_SPLASH_H
++#define __SRGN_SPLASH_H
++
++#ifdef CONFIG_SRGN_SPLASH
++void srgn_splash_status(const char *message);
++#else
++static inline void srgn_splash_status(const char *message) {}
++#endif
++
++#endif

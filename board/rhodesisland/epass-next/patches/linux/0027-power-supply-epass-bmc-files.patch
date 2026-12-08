@@ -1,0 +1,132 @@
+From: ePass contributors <epass@localhost>
+Subject: [PATCH] power: supply: expose runtime file mailbox over BMC SPI
+
+Upstream: Not applicable [board-specific ePass BMC runtime protocol]
+Signed-off-by: ePass contributors <epass@localhost>
+---
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -18,6 +18,9 @@
+ #define BMC_POWEROFF 3
+ #define BMC_CONTROL 4
+ #define BMC_FEL 5
++#define BMC_FILE_POLL 6
++#define BMC_FILE_REPLY 7
++#define BMC_FILE_SIZE 1952
+ #define BMC_RESPONSE BIT(31)
+ #define BMC_BATTERY_VALID BIT(1)
+ #define BMC_CHARGING BIT(2)
+@@ -63,7 +66,8 @@
+ }
+ 
+ /* The slave publishes replies asynchronously; zero frames never issue commands. */
+-static int bmc_exchange(struct epass_bmc *bmc, u32 op, const char *command)
++static int bmc_exchange_data(struct epass_bmc *bmc, u32 op,
++			     const void *payload, size_t length)
+ {
+ 	u32 sequence = ++bmc->sequence;
+ 	u32 epoch = bmc->epoch;
+@@ -77,9 +81,11 @@
+ 	put_unaligned_le32(sequence, bmc->tx + 8);
+ 	put_unaligned_le32(op, bmc->tx + 12);
+ 	put_unaligned_le32(op == BMC_GET ? 0 : epoch, bmc->tx + 16);
+-	if (command) {
+-		put_unaligned_le32(strlen(command), bmc->tx + 20);
+-		memcpy(bmc->tx + 96, command, strlen(command));
++	if (length) {
++		if (length > BMC_FILE_SIZE)
++			return -EMSGSIZE;
++		put_unaligned_le32(length, bmc->tx + 20);
++		memcpy(bmc->tx + 96, payload, length);
+ 	}
+ 	put_unaligned_le32(crc32_le(~0, bmc->tx, BMC_CRC_OFFSET) ^ ~0,
+ 			   bmc->tx + BMC_CRC_OFFSET);
+@@ -130,7 +136,12 @@
+ 
+ static int bmc_command(struct epass_bmc *bmc, u32 op)
+ {
+-	return bmc_exchange(bmc, op, NULL);
++	return bmc_exchange_data(bmc, op, NULL, 0);
++}
++
++static int bmc_exchange(struct epass_bmc *bmc, u32 op, const char *command)
++{
++	return bmc_exchange_data(bmc, op, command, strlen(command));
+ }
+ 
+ static void bmc_poll(struct work_struct *work)
+@@ -314,6 +325,61 @@
+ 	return ret ? ret : count;
+ }
+ 
++static ssize_t file_request_read(struct file *file, struct kobject *kobj,
++				const struct bin_attribute *attr, char *buf,
++				loff_t offset, size_t count)
++{
++	struct device *dev = kobj_to_dev(kobj);
++	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
++	int ret;
++	u32 length;
++
++	if (offset || count < BMC_FILE_SIZE + 4)
++		return -EINVAL;
++	mutex_lock(&bmc->lock);
++	ret = bmc->stopping ? -ESHUTDOWN : bmc_command(bmc, BMC_FILE_POLL);
++	if (!ret) {
++		length = get_unaligned_le32(bmc->rx + 44);
++		if (length > BMC_FILE_SIZE || (length && length < 4))
++			ret = -EPROTO;
++		else {
++			if (length) {
++				put_unaligned_le32(bmc->epoch, buf);
++				memcpy(buf + 4, bmc->rx + 96, length);
++			}
++			ret = length ? length + 4 : 0;
++		}
++	}
++	mutex_unlock(&bmc->lock);
++	return ret;
++}
++
++static ssize_t file_response_write(struct file *file, struct kobject *kobj,
++				  const struct bin_attribute *attr, char *buf,
++				  loff_t offset, size_t count)
++{
++	struct device *dev = kobj_to_dev(kobj);
++	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
++	int ret;
++
++	if (offset || count < 8 || count > BMC_FILE_SIZE + 4)
++		return -EINVAL;
++	mutex_lock(&bmc->lock);
++	ret = bmc->stopping ? -ESHUTDOWN :
++		get_unaligned_le32(buf) != bmc->epoch ? -ESTALE :
++		bmc_exchange_data(bmc, BMC_FILE_REPLY, buf + 4, count - 4);
++	mutex_unlock(&bmc->lock);
++	return ret ? ret : count;
++}
++
++static BIN_ATTR_RO(file_request, BMC_FILE_SIZE + 4);
++static BIN_ATTR_WO(file_response, BMC_FILE_SIZE + 4);
++static const struct bin_attribute *bmc_bin_attrs[] = {
++	&bin_attr_file_request,
++	&bin_attr_file_response,
++	NULL,
++};
++
+ static DEVICE_ATTR_WO(bmc_control);
+ static DEVICE_ATTR(wifi_status, 0400, wifi_status_show, NULL);
+ static DEVICE_ATTR(reboot_fel, 0600, reboot_fel_show, reboot_fel_store);
+@@ -333,7 +399,11 @@
+ 	&dev_attr_reboot_fel.attr,
+ 	NULL,
+ };
+-ATTRIBUTE_GROUPS(bmc);
++static const struct attribute_group bmc_group = {
++	.attrs = bmc_attrs,
++	.bin_attrs = bmc_bin_attrs,
++};
++__ATTRIBUTE_GROUPS(bmc);
+ 
+ static const struct power_supply_desc bmc_desc = {
+ 	.name = "epass-bmc",

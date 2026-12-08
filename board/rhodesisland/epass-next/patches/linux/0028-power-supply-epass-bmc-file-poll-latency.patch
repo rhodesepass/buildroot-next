@@ -1,0 +1,34 @@
+From: ePass contributors <epass@localhost>
+Subject: [PATCH] power: supply: poll file replies with a short bounded sleep
+
+Upstream: Not applicable [board-specific ePass BMC runtime protocol]
+Signed-off-by: ePass contributors <epass@localhost>
+---
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -71,6 +71,8 @@
+ {
+ 	u32 sequence = ++bmc->sequence;
+ 	u32 epoch = bmc->epoch;
++	bool file_op = op == BMC_FILE_POLL || op == BMC_FILE_REPLY;
++	unsigned long deadline = jiffies + msecs_to_jiffies(300);
+ 	int ret, attempt;
+ 
+ 	if (!sequence)
+@@ -93,8 +95,14 @@
+ 	if (ret)
+ 		return ret;
+ 	memset(bmc->tx, 0, BMC_FRAME_SIZE);
+-	for (attempt = 0; attempt < (op == BMC_CONTROL ? 150 : 15); attempt++) {
+-		msleep(20);
++	for (attempt = 0; attempt < (file_op || op == BMC_CONTROL ? 150 : 15); attempt++) {
++		if (file_op) {
++			if (time_after_eq(jiffies, deadline))
++				break;
++			usleep_range(1000, 2000);
++		} else {
++			msleep(20);
++		}
+ 		ret = bmc_transfer(bmc);
+ 		if (ret)
+ 			return ret;

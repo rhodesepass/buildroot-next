@@ -1,0 +1,45 @@
+From: ePass maintainers
+Subject: [PATCH] iommu: sunxi: support firmware direct mappings before attach
+
+The IOMMU core may map firmware ranges inside iommu_device_register().
+Set up the device used for page-table cache maintenance before registration.
+The first hardware attach flushes the caches before starting translation.
+
+diff --git a/drivers/iommu/sunxi-iommu.c b/drivers/iommu/sunxi-iommu.c
+--- a/drivers/iommu/sunxi-iommu.c
++++ b/drivers/iommu/sunxi-iommu.c
+@@ -569,7 +571,7 @@ static int sunxi_iommu_map(struct iommu_domain *domain, unsigned long iova,
+ 		flush_count << 2, DMA_TO_DEVICE);
+ 
+ out:
+-	if (!(prot & BIT(16)))
++	if (tlb_init_flag && !(prot & BIT(16)))
+ 		sunxi_zap_tlb(global_iommu_dev, iova, size);
+ 	mutex_unlock(&sunxi_domain->dt_lock);
+ 
+@@ -1697,6 +1699,10 @@ static int sunxi_iommu_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 
++	/* Registration can install firmware mappings before the first attach. */
++	if (!dma_dev)
++		dma_dev = dev;
++
+ 	ret = iommu_device_register(&sunxi_iommu->iommu, &sunxi_iommu_ops,
+ 				    dev);
+ 	if (ret) {
+@@ -1704,12 +1710,11 @@ static int sunxi_iommu_probe(struct platform_device *pdev)
+ 		goto err_remove_sysfs;
+ 	}
+ 
+-	if (!dma_dev)
+-		dma_dev = dev;
+-
+ 	return 0;
+ 
+ err_remove_sysfs:
++	if (dma_dev == dev)
++		dma_dev = NULL;
+ 	iommu_device_sysfs_remove(&sunxi_iommu->iommu);
+ err_clk:
+ 	free_irq(irq, sunxi_iommu);

@@ -1,0 +1,202 @@
+From: ePass contributors <epass@localhost>
+Subject: [PATCH] power: supply: expose ePass BMC Wi-Fi and orderly FEL restart
+
+Upstream: Not applicable [board-specific ePass BMC runtime protocol]
+Signed-off-by: ePass contributors <epass@localhost>
+---
+diff --git a/drivers/power/supply/epass_bmc.c b/drivers/power/supply/epass_bmc.c
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -16,6 +16,8 @@
+ #define BMC_GET 1
+ #define BMC_READY 2
+ #define BMC_POWEROFF 3
++#define BMC_CONTROL 4
++#define BMC_FEL 5
+ #define BMC_RESPONSE BIT(31)
+ #define BMC_BATTERY_VALID BIT(1)
+ #define BMC_CHARGING BIT(2)
+@@ -36,6 +38,8 @@
+ 	u32 millivolts;
+ 	u32 capacity;
+ 	char version[33];
++	char control_reply[1024];
++	bool reboot_fel;
+ 	unsigned long updated;
+ 	bool valid;
+ 	bool ready;
+@@ -59,7 +63,7 @@
+ }
+ 
+ /* The slave publishes replies asynchronously; zero frames never issue commands. */
+-static int bmc_command(struct epass_bmc *bmc, u32 op)
++static int bmc_exchange(struct epass_bmc *bmc, u32 op, const char *command)
+ {
+ 	u32 sequence = ++bmc->sequence;
+ 	u32 epoch = bmc->epoch;
+@@ -73,13 +77,17 @@
+ 	put_unaligned_le32(sequence, bmc->tx + 8);
+ 	put_unaligned_le32(op, bmc->tx + 12);
+ 	put_unaligned_le32(op == BMC_GET ? 0 : epoch, bmc->tx + 16);
++	if (command) {
++		put_unaligned_le32(strlen(command), bmc->tx + 20);
++		memcpy(bmc->tx + 96, command, strlen(command));
++	}
+ 	put_unaligned_le32(crc32_le(~0, bmc->tx, BMC_CRC_OFFSET) ^ ~0,
+ 			   bmc->tx + BMC_CRC_OFFSET);
+ 	ret = bmc_transfer(bmc);
+ 	if (ret)
+ 		return ret;
+ 	memset(bmc->tx, 0, BMC_FRAME_SIZE);
+-	for (attempt = 0; attempt < 15; attempt++) {
++	for (attempt = 0; attempt < (op == BMC_CONTROL ? 150 : 15); attempt++) {
+ 		msleep(20);
+ 		ret = bmc_transfer(bmc);
+ 		if (ret)
+@@ -107,11 +115,22 @@
+ 		bmc->version[32] = '\0';
+ 		bmc->updated = jiffies;
+ 		bmc->valid = true;
++		if (op == BMC_CONTROL) {
++			if (!memchr(bmc->rx + 96, 0, sizeof(bmc->control_reply)))
++				return -EPROTO;
++			memcpy(bmc->control_reply, bmc->rx + 96,
++			       sizeof(bmc->control_reply));
++		}
+ 		if (op == BMC_READY)
+ 			bmc->ready = true;
+ 		return 0;
+ 	}
+ 	return -ETIMEDOUT;
++}
++
++static int bmc_command(struct epass_bmc *bmc, u32 op)
++{
++	return bmc_exchange(bmc, op, NULL);
+ }
+ 
+ static void bmc_poll(struct work_struct *work)
+@@ -230,6 +249,75 @@
+ 	return ret ? ret : count;
+ }
+ 
++static ssize_t bmc_control_store(struct device *dev, struct device_attribute *attr,
++				 const char *buf, size_t count)
++{
++	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
++	char command[201];
++	int ret;
++
++	if (!count || count > 200 || memchr(buf, 0, count))
++		return -EINVAL;
++	memcpy(command, buf, count);
++	command[count] = 0;
++	strim(command);
++	if (strcmp(command, "wifi-ap") && strcmp(command, "wifi-stop") &&
++	    strncmp(command, "wifi-sta ", 9))
++		return -EINVAL;
++	mutex_lock(&bmc->lock);
++	ret = bmc->stopping ? -ESHUTDOWN : bmc_command(bmc, BMC_GET);
++	if (!ret)
++		ret = bmc_exchange(bmc, BMC_CONTROL, command);
++	mutex_unlock(&bmc->lock);
++	return ret ? ret : count;
++}
++
++static ssize_t wifi_status_show(struct device *dev, struct device_attribute *attr,
++				char *buf)
++{
++	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
++	int ret;
++
++	mutex_lock(&bmc->lock);
++	ret = bmc->stopping ? -ESHUTDOWN : bmc_command(bmc, BMC_GET);
++	if (!ret)
++		ret = bmc_exchange(bmc, BMC_CONTROL, "wifi-status");
++	if (!ret)
++		ret = sysfs_emit(buf, "%s\n", bmc->control_reply);
++	mutex_unlock(&bmc->lock);
++	return ret;
++}
++
++static ssize_t reboot_fel_show(struct device *dev, struct device_attribute *attr,
++			       char *buf)
++{
++	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
++
++	return sysfs_emit(buf, "%u\n", READ_ONCE(bmc->reboot_fel));
++}
++
++static ssize_t reboot_fel_store(struct device *dev, struct device_attribute *attr,
++				const char *buf, size_t count)
++{
++	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
++	bool enabled;
++	int ret;
++
++	ret = kstrtobool(buf, &enabled);
++	if (ret)
++		return ret;
++	mutex_lock(&bmc->lock);
++	ret = bmc->stopping ? -ESHUTDOWN : bmc_command(bmc, BMC_GET);
++	if (!ret)
++		WRITE_ONCE(bmc->reboot_fel, enabled);
++	mutex_unlock(&bmc->lock);
++	return ret ? ret : count;
++}
++
++static DEVICE_ATTR_WO(bmc_control);
++static DEVICE_ATTR(wifi_status, 0400, wifi_status_show, NULL);
++static DEVICE_ATTR(reboot_fel, 0600, reboot_fel_show, reboot_fel_store);
++
+ static DEVICE_ATTR(bmc_version, 0444, bmc_attribute_show, NULL);
+ static DEVICE_ATTR(boot_epoch, 0444, bmc_attribute_show, NULL);
+ static DEVICE_ATTR(power_state, 0444, bmc_attribute_show, NULL);
+@@ -240,6 +328,9 @@
+ 	&dev_attr_boot_epoch.attr,
+ 	&dev_attr_power_state.attr,
+ 	&dev_attr_boot_ready.attr,
++	&dev_attr_bmc_control.attr,
++	&dev_attr_wifi_status.attr,
++	&dev_attr_reboot_fel.attr,
+ 	NULL,
+ };
+ ATTRIBUTE_GROUPS(bmc);
+@@ -284,6 +375,26 @@
+ /* SPI sleeps, so the actual request must run in the prepare callback. */
+ static int bmc_poweroff(struct sys_off_data *data)
+ {
++	return NOTIFY_DONE;
++}
++
++static int bmc_restart_prepare(struct sys_off_data *data)
++{
++	struct epass_bmc *bmc = data->cb_data;
++	int ret;
++
++	if (!READ_ONCE(bmc->reboot_fel))
++		return NOTIFY_DONE;
++	bmc_stop(bmc);
++	mutex_lock(&bmc->lock);
++	ret = bmc_command(bmc, BMC_GET);
++	if (!ret)
++		ret = bmc_command(bmc, BMC_FEL);
++	mutex_unlock(&bmc->lock);
++	if (ret)
++		dev_err(&bmc->spi->dev, "BMC FEL request failed: %d\n", ret);
++	else
++		msleep(2000);
+ 	return NOTIFY_DONE;
+ }
+ 
+@@ -323,6 +434,10 @@
+ 					  SYS_OFF_PRIO_DEFAULT, bmc_poweroff, bmc);
+ 	if (ret)
+ 		return ret;
++	ret = devm_register_sys_off_handler(&spi->dev, SYS_OFF_MODE_RESTART_PREPARE,
++					  SYS_OFF_PRIO_DEFAULT, bmc_restart_prepare, bmc);
++	if (ret)
++		return ret;
+ 	ret = devm_add_action_or_reset(&spi->dev, bmc_stop, bmc);
+ 	if (ret)
+ 		return ret;

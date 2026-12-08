@@ -1,0 +1,19 @@
+#!/bin/sh
+
+case "$1" in
+    start)
+        start-stop-daemon -S -b -m -p /var/run/epnfiles.pid -x /usr/bin/epnfiles
+        ;;
+    stop)
+        start-stop-daemon -K -p /var/run/epnfiles.pid -x /usr/bin/epnfiles
+        rm -f /var/run/epnfiles.pid
+        ;;
+    restart)
+        "$0" stop
+        "$0" start
+        ;;
+    *)
+        echo "用法：$0 {start|stop|restart}"
+        exit 1
+        ;;
+esac

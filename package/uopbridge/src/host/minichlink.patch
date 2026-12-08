@@ -1,0 +1,52 @@
+--- a/minichlink/Makefile
++++ b/minichlink/Makefile
+@@ -1,7 +1,7 @@
+ TOOLS:=minichlink minichlink.so
+ 
+ CFLAGS:=-O0 -g3 -Wall -Wno-unused-function -DCH32V003 -I. -DMINICHLINK
+-C_S:=minichlink.c pgm-wch-linke.c pgm-wch-isp.c pgm-esp32s2-ch32xx.c nhc-link042.c ardulink.c serial_dev.c pgm-b003fun.c minichgdb.c chips.c ch5xx.c
++C_S:=minichlink.c pgm-uopbridge.c pgm-wch-linke.c pgm-wch-isp.c pgm-esp32s2-ch32xx.c nhc-link042.c ardulink.c serial_dev.c pgm-b003fun.c minichgdb.c chips.c ch5xx.c
+ H_S:=cmdserver.h funconfig.h hidapi.h libusb.h microgdbstub.h minichlink.h serial_dev.h terminalhelp.h
+ 
+ # General Note: To use with GDB, gdb-multiarch
+--- a/minichlink/minichlink.h
++++ b/minichlink/minichlink.h
+@@ -271,6 +271,7 @@
+ extern struct MiniChlinkFunctions MCF;
+ 
+ // Returns 'dev' on success, else 0.
++void * TryInit_UopBridge(void);
+ void * TryInit_WCHLinkE(const init_hints_t * hints);
+ void * TryInit_WCHISP(void);
+ void * TryInit_ESP32S2CHFUN(uint32_t id);
+--- a/minichlink/minichlink.c
++++ b/minichlink/minichlink.c
+@@ -48,7 +48,9 @@
+ 	const char * specpgm = init_hints->specific_programmer;
+ 	if( specpgm )
+ 	{
+-		if( strcmp( specpgm, "linke" ) == 0 )
++		if( strcmp( specpgm, "uopbridge" ) == 0 )
++			dev = TryInit_UopBridge();
++		else if( strcmp( specpgm, "linke" ) == 0 )
+ 			dev = TryInit_WCHLinkE(init_hints);
+ 		else if( strcmp( specpgm, "isp" ) == 0 )
+ 			dev = TryInit_WCHISP();
+@@ -770,7 +772,7 @@
+ 				if( MCF.VendorCommand )
+-					if( MCF.VendorCommand( dev, argv[iarg++] ) )
++					if( MCF.VendorCommand( dev, argv[iarg] ) )
+ 						goto unimplemented;
+ 				break;
+ 			}
+ 			case 'r':
+ 			{
+@@ -1070,7 +1072,7 @@
+ 	fprintf( stderr, " -f Disable 5V\n" );
+ 	fprintf( stderr, " -k Skip programmer initialization\n" );
+ 	fprintf( stderr, " -c [serial port for Ardulink, try /dev/ttyACM0 or COM11 etc] or [VID+PID of USB for b003boot, try 0x1209b003]\n" );
+-	fprintf( stderr, " -C [specified programmer, eg. b003boot, ardulink, esp32s2chfun, funprog, isp, linke]\n" );
++	fprintf( stderr, " -C [specified programmer, eg. b003boot, ardulink, esp32s2chfun, funprog, isp, linke, uopbridge]\n" );
+ 	fprintf( stderr, " -l [programmer USB serial; omit for default device selection]\n" );
+ 	fprintf( stderr, " -u Clear all code flash - by power off (also can unbrick)\n" );
+ 	fprintf( stderr, " -a Reboot into Halt\n" );

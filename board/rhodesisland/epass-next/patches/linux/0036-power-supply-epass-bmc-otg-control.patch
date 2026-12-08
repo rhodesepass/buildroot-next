@@ -1,0 +1,12 @@
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -282,7 +282,8 @@ static ssize_t bmc_control_store(struct device *dev, struct device_attribute *attr,
+ 	memcpy(command, buf, count);
+ 	command[count] = 0;
+ 	strim(command);
+-	if (strcmp(command, "wifi-ap") && strcmp(command, "wifi-stop") &&
++	if (strcmp(command, "otg-on") && strcmp(command, "otg-off") &&
++	    strcmp(command, "wifi-ap") && strcmp(command, "wifi-stop") &&
+ 	    strncmp(command, "wifi-sta ", 9))
+ 		return -EINVAL;
+ 	mutex_lock(&bmc->lock);

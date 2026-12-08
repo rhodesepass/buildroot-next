@@ -1,0 +1,81 @@
+Subject: [PATCH] usb: gadget: expose the current UDC frame number
+
+On ePass D1s the MUSB peripheral can keep reporting configured after a
+cable is removed. Expose the controller's USB frame number so userspace
+can detect loss of bus activity when FunctionFS events are delayed.
+
+diff --git a/Documentation/ABI/stable/sysfs-class-udc b/Documentation/ABI/stable/sysfs-class-udc
+index d1e2f3ec1..d076b5593 100644
+--- a/Documentation/ABI/stable/sysfs-class-udc
++++ b/Documentation/ABI/stable/sysfs-class-udc
+@@ -91,3 +91,11 @@ Contact:	Felipe Balbi <balbi@kernel.org>
+ Description:
+ 		Prints out name of currently running USB Gadget Driver.
+ Users:
++
++What:		/sys/class/udc/<udc>/frame_number
++Date:		November 2026
++Description:
++		Read-only current USB frame number, as reported by the device
++		controller. A controller without frame-number support returns
++		EOPNOTSUPP. A stopped or runtime-suspended controller returns
++		ENODEV or EAGAIN, respectively.
+diff --git a/drivers/usb/gadget/udc/core.c b/drivers/usb/gadget/udc/core.c
+index 068423fc5..a33a61514 100644
+--- a/drivers/usb/gadget/udc/core.c
++++ b/drivers/usb/gadget/udc/core.c
+@@ -15,6 +15,7 @@
+ #include <linux/idr.h>
+ #include <linux/err.h>
+ #include <linux/dma-mapping.h>
++#include <linux/pm_runtime.h>
+ #include <linux/sched/task_stack.h>
+ #include <linux/workqueue.h>
+ 
+@@ -1841,6 +1842,38 @@ static ssize_t state_show(struct device *dev, struct device_attribute *attr,
+ }
+ static DEVICE_ATTR_RO(state);
+ 
++static ssize_t frame_number_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct usb_udc *udc = container_of(dev, struct usb_udc, dev);
++	struct usb_gadget *gadget = udc->gadget;
++	struct device *controller = dev->parent;
++	int frame, pm;
++
++	if (!gadget->ops->get_frame)
++		return -EOPNOTSUPP;
++
++	mutex_lock(&udc->connect_lock);
++	if (!udc->started) {
++		frame = -ENODEV;
++		goto out;
++	}
++
++	pm = pm_runtime_get_if_active(controller);
++	if (!pm) {
++		frame = -EAGAIN;
++		goto out;
++	}
++
++	frame = usb_gadget_frame_number(gadget);
++	if (pm > 0)
++		pm_runtime_put(controller);
++out:
++	mutex_unlock(&udc->connect_lock);
++	return frame < 0 ? frame : sysfs_emit(buf, "%d\n", frame);
++}
++static DEVICE_ATTR_RO(frame_number);
++
+ static ssize_t function_show(struct device *dev, struct device_attribute *attr,
+ 			     char *buf)
+ {
+@@ -1892,6 +1925,7 @@ static struct attribute *usb_udc_attrs[] = {
+ 	&dev_attr_srp.attr,
+ 	&dev_attr_soft_connect.attr,
+ 	&dev_attr_state.attr,
++	&dev_attr_frame_number.attr,
+ 	&dev_attr_function.attr,
+ 	&dev_attr_current_speed.attr,
+ 	&dev_attr_maximum_speed.attr,

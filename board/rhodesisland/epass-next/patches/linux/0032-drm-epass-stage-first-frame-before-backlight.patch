@@ -1,0 +1,155 @@
+From: ePass maintainers
+Subject: [PATCH] drm: stage the first ePass DSI frame before enabling the backlight
+
+Keep the TCON enabled for plane programming, then bring up DSI with the
+initial scanout staged. Send the ST7703 DCS sequence before high-speed video
+and leave the backlight off for two frame periods after HS video starts.
+
+--- a/drivers/gpu/drm/panel/panel-sitronix-st7703.c
++++ b/drivers/gpu/drm/panel/panel-sitronix-st7703.c
+@@ -885,7 +885,7 @@
+ 	.init_sequence = epassnext_panel_init_sequence,
+ };
+ 
+-static int st7703_enable(struct drm_panel *panel)
++static int st7703_panel_init(struct drm_panel *panel)
+ {
+ 	struct st7703 *ctx = panel_to_st7703(panel);
+ 	struct mipi_dsi_device *dsi = to_mipi_dsi_device(ctx->dev);
+@@ -906,6 +906,16 @@
+ 	return dsi_ctx.accum_err;
+ }
+ 
++static int st7703_enable(struct drm_panel *panel)
++{
++	struct st7703 *ctx = panel_to_st7703(panel);
++
++	if (ctx->desc == &epassnext_panel_desc)
++		return panel->prepared ? 0 : -EIO;
++
++	return st7703_panel_init(panel);
++}
++
+ static int st7703_disable(struct drm_panel *panel)
+ {
+ 	struct st7703 *ctx = panel_to_st7703(panel);
+@@ -960,6 +970,15 @@
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+ 	usleep_range(15000, 20000);
+ 
++	/* ePass sends DCS before HS, but enables its backlight after scanout. */
++	if (ctx->desc == &epassnext_panel_desc) {
++		ret = st7703_panel_init(panel);
++		if (ret) {
++			st7703_unprepare(panel);
++			return ret;
++		}
++	}
++
+ 	return 0;
+ }
+ 
+--- a/drivers/gpu/drm/sun4i/sun4i_framebuffer.c
++++ b/drivers/gpu/drm/sun4i/sun4i_framebuffer.c
+@@ -6,6 +6,8 @@
+  * Maxime Ripard <maxime.ripard@free-electrons.com>
+  */
+ 
++#include <linux/of.h>
++
+ #include <drm/drm_atomic.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_blend.h>
+@@ -40,6 +42,27 @@
+ 	.atomic_commit_tail	= drm_atomic_helper_commit_tail_rpm,
+ };
+ 
++static void epass_de_commit_tail(struct drm_atomic_state *state)
++{
++	struct drm_device *dev = state->dev;
++
++	drm_atomic_helper_commit_modeset_disables(dev, state);
++	drm_atomic_helper_commit_crtc_enable(dev, state);
++	drm_atomic_helper_commit_encoder_bridge_pre_enable(dev, state);
++	/* Keep TCON running for the mixer, but stage its first frame before DSI. */
++	drm_atomic_helper_commit_planes(dev, state, DRM_PLANE_COMMIT_ACTIVE_ONLY);
++	drm_atomic_helper_commit_encoder_bridge_enable(dev, state);
++	drm_atomic_helper_commit_writebacks(dev, state);
++	drm_atomic_helper_fake_vblank(state);
++	drm_atomic_helper_commit_hw_done(state);
++	drm_atomic_helper_wait_for_vblanks(dev, state);
++	drm_atomic_helper_cleanup_planes(dev, state);
++}
++
++static const struct drm_mode_config_helper_funcs epass_de_mode_config_helpers = {
++	.atomic_commit_tail = epass_de_commit_tail,
++};
++
+ void sun4i_framebuffer_init(struct drm_device *drm)
+ {
+ 	drm_mode_config_reset(drm);
+@@ -48,5 +71,8 @@
+ 	drm->mode_config.max_height = 8192;
+ 
+ 	drm->mode_config.funcs = &sun4i_de_mode_config_funcs;
+-	drm->mode_config.helper_private = &sun4i_de_mode_config_helpers;
++	if (of_machine_is_compatible("rhodesisland,epass-next"))
++		drm->mode_config.helper_private = &epass_de_mode_config_helpers;
++	else
++		drm->mode_config.helper_private = &sun4i_de_mode_config_helpers;
+ }
+--- a/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
++++ b/drivers/gpu/drm/sun4i/sun6i_mipi_dsi.c
+@@ -6,9 +6,11 @@
+  * Maxime Ripard <maxime.ripard@bootlin.com>
+  */
+ 
++#include <linux/backlight.h>
+ #include <linux/clk.h>
+ #include <linux/component.h>
+ #include <linux/crc-ccitt.h>
++#include <linux/delay.h>
+ #include <linux/module.h>
+ #include <linux/of_address.h>
+ #include <linux/phy/phy-mipi-dphy.h>
+@@ -745,6 +747,8 @@
+ 	struct drm_display_mode *mode = &encoder->crtc->state->adjusted_mode;
+ 	struct sun6i_dsi *dsi = encoder_to_sun6i_dsi(encoder);
+ 	struct mipi_dsi_device *device = dsi->device;
++	bool epass_panel = of_device_is_compatible(device->dev.of_node,
++						  "rhodesisland,epassnext-panel");
+ 	union phy_configure_opts opts = { };
+ 	struct phy_configure_opts_mipi_dphy *cfg = &opts.mipi_dphy;
+ 	u16 delay;
+@@ -752,6 +756,9 @@
+ 
+ 	DRM_DEBUG_DRIVER("Enabling DSI output\n");
+ 
++	if (epass_panel && dsi->panel)
++		backlight_disable(dsi->panel->backlight);
++
+ 	err = regulator_enable(dsi->regulator);
+ 	if (err)
+ 		dev_warn(dsi->dev, "failed to enable VCC-DSI supply: %d\n", err);
+@@ -818,7 +825,7 @@
+ 	 * ordering on the panels I've tested it with, so I guess this
+ 	 * will do for now, until that IP is better understood.
+ 	 */
+-	if (dsi->panel)
++	if (dsi->panel && !epass_panel)
+ 		drm_panel_enable(dsi->panel);
+ 
+ 	sun6i_dsi_start(dsi, DSI_START_HSC);
+@@ -826,6 +833,12 @@
+ 	udelay(1000);
+ 
+ 	sun6i_dsi_start(dsi, DSI_START_HSD);
++
++	if (epass_panel) {
++		/* Allow a full frame even if HS starts partway through a frame. */
++		msleep(DIV_ROUND_UP(2000, max(1, drm_mode_vrefresh(mode))));
++		drm_panel_enable(dsi->panel);
++	}
+ }
+ 
+ static void sun6i_dsi_encoder_disable(struct drm_encoder *encoder)

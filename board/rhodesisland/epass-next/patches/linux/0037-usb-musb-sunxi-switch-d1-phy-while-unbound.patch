@@ -1,0 +1,17 @@
+--- a/drivers/usb/musb/sunxi.c
++++ b/drivers/usb/musb/sunxi.c
+@@ -99,8 +99,13 @@
+ 	struct sunxi_glue *glue = container_of(work, struct sunxi_glue, work);
+ 	bool vbus_on, phy_on;
+ 
+-	if (!test_bit(SUNXI_MUSB_FL_ENABLED, &glue->flags))
++	if (!test_bit(SUNXI_MUSB_FL_ENABLED, &glue->flags)) {
++		/* On D1 the unbound UDC still owns the EHCI/OHCI PHY mux. */
++		if (of_device_is_compatible(glue->dev->of_node, "allwinner,sun20i-d1-musb") &&
++		    test_and_clear_bit(SUNXI_MUSB_FL_PHY_MODE_PEND, &glue->flags))
++			phy_set_mode(glue->phy, glue->phy_mode);
+ 		return;
++	}
+ 
+ 	if (test_and_clear_bit(SUNXI_MUSB_FL_HOSTMODE_PEND, &glue->flags)) {
+ 		struct musb *musb = glue->musb;

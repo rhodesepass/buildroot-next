@@ -1,0 +1,602 @@
+Subject: [PATCH] media: sun8i-rotate: support the D1 G2D writeback mixer
+
+Share runtime PM, TOP and the IRQ with the D1 rotator. Submit synchronous
+one-to-one ARGB8888 COPY and SRC_OVER jobs within a single DMA-BUF. The
+extended TOP register window opts in. Small rotate-only windows retain
+the original V4L2 interface.
+
+Upstream: Not submitted [experimental board-specific media ioctl]
+---
+diff --git a/Documentation/devicetree/bindings/media/allwinner,sun8i-a83t-de2-rotate.yaml b/Documentation/devicetree/bindings/media/allwinner,sun8i-a83t-de2-rotate.yaml
+--- a/Documentation/devicetree/bindings/media/allwinner,sun8i-a83t-de2-rotate.yaml
++++ b/Documentation/devicetree/bindings/media/allwinner,sun8i-a83t-de2-rotate.yaml
+@@ -18,7 +18,8 @@
+   On the D1/T113 the very same core is not part of the display engine.  It is
+   embedded in the G2D block at offset 0x28000, is clocked from the main CCU
+   instead of the display engine clock controller, and its gating and soft reset
+-  live in the G2D TOP registers, which are described by a second reg range.
++  live in the G2D TOP registers. A second reg range starting at G2D TOP can
++  also cover the mixer, which shares the clocks and interrupt with the rotator.
+ 
+ properties:
+   compatible:
+@@ -33,7 +34,10 @@
+     minItems: 1
+     items:
+       - description: Rotate engine registers
+-      - description: G2D TOP registers holding the rotate gating and soft reset
++      - description: |
++          G2D TOP registers. A 0x10-byte window exposes the gating and soft
++          reset for rotation. A 0x9000-byte window also includes the mixer,
++          blender, video and UI layers, writeback and scaler.
+ 
+   interrupts:
+     maxItems: 1
+diff --git a/drivers/media/platform/sunxi/sun8i-rotate/Makefile b/drivers/media/platform/sunxi/sun8i-rotate/Makefile
+--- a/drivers/media/platform/sunxi/sun8i-rotate/Makefile
++++ b/drivers/media/platform/sunxi/sun8i-rotate/Makefile
+@@ -1,5 +1,6 @@
+ # SPDX-License-Identifier: GPL-2.0
+ sun8i-rotate-y += sun8i_rotate.o
+ sun8i-rotate-y += sun8i_formats.o
++sun8i-rotate-y += sun20i_mixer.o
+ 
+ obj-$(CONFIG_VIDEO_SUN8I_ROTATE) += sun8i-rotate.o
+diff --git a/drivers/media/platform/sunxi/sun8i-rotate/sun8i-rotate.h b/drivers/media/platform/sunxi/sun8i-rotate/sun8i-rotate.h
+--- a/drivers/media/platform/sunxi/sun8i-rotate/sun8i-rotate.h
++++ b/drivers/media/platform/sunxi/sun8i-rotate/sun8i-rotate.h
+@@ -8,6 +8,7 @@
+ #ifndef _SUN8I_ROTATE_H_
+ #define _SUN8I_ROTATE_H_
+ 
++#include <linux/completion.h>
+ #include <media/v4l2-ctrls.h>
+ #include <media/v4l2-device.h>
+ #include <media/v4l2-mem2mem.h>
+@@ -100,7 +101,7 @@
+  * On D1/T113 this IP does not live in the DE; it sits inside the G2D block at
+  * offset 0x28000, and its clock gating and soft reset are in the G2D TOP block
+  * (the second reg range) rather than in the DE clock controller.  Bit 1 is the
+- * rotate engine, bit 0 is the G2D mixer which has no driver and is left alone.
++ * rotate engine and bit 0 controls the independent writeback mixer.
+  */
+ #define G2D_TOP_SCLK_GATE		0x00
+ #define G2D_TOP_HCLK_GATE		0x04
+@@ -146,6 +147,12 @@
+ 
+ 	void __iomem		*base;
+ 	void __iomem		*top;
++	struct completion	mixer_done;
++	u64			mixer_timeline;
++	u64			mixer_seq;
++	int			irq;
++	bool			has_mixer;
++	bool			mixer_waiting;
+ 
+ 	struct clk		*bus_clk;
+ 	struct clk		*mod_clk;
+@@ -156,4 +163,8 @@
+ 	const struct rotate_variant *variant;
+ };
+ 
++bool sun20i_mixer_irq(struct rotate_dev *dev);
++long sun20i_mixer_ioctl(struct file *file, void *priv, bool valid_prio,
++		       unsigned int cmd, void *arg);
++
+ #endif
+diff --git a/drivers/media/platform/sunxi/sun8i-rotate/sun8i_rotate.c b/drivers/media/platform/sunxi/sun8i-rotate/sun8i_rotate.c
+--- a/drivers/media/platform/sunxi/sun8i-rotate/sun8i_rotate.c
++++ b/drivers/media/platform/sunxi/sun8i-rotate/sun8i_rotate.c
+@@ -6,6 +6,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/dma-fence.h>
+ #include <linux/interrupt.h>
+ #include <linux/io.h>
+ #include <linux/iopoll.h>
+@@ -143,17 +144,15 @@
+ 	struct rotate_dev *dev = data;
+ 	struct rotate_ctx *ctx;
+ 	unsigned int val;
++	bool mixer_done = sun20i_mixer_irq(dev);
+ 
+ 	ctx = v4l2_m2m_get_curr_priv(dev->m2m_dev);
+-	if (!ctx) {
+-		v4l2_err(&dev->v4l2_dev,
+-			 "Instance released before the end of transaction\n");
+-		return IRQ_NONE;
+-	}
++	if (!ctx)
++		return IRQ_RETVAL(mixer_done);
+ 
+ 	val = rotate_read(dev, ROTATE_INT);
+ 	if (!(val & ROTATE_INT_FINISH_IRQ))
+-		return IRQ_NONE;
++		return IRQ_RETVAL(mixer_done);
+ 
+ 	/* clear flag and disable irq */
+ 	rotate_write(dev, ROTATE_INT, ROTATE_INT_FINISH_IRQ);
+@@ -420,6 +419,7 @@
+ }
+ 
+ static const struct v4l2_ioctl_ops rotate_ioctl_ops = {
++	.vidioc_default			= sun20i_mixer_ioctl,
+ 	.vidioc_querycap		= rotate_querycap,
+ 
+ 	.vidioc_enum_framesizes		= rotate_enum_framesizes,
+@@ -784,22 +784,21 @@
+ 	if (irq <= 0)
+ 		return irq;
+ 
+-	ret = devm_request_irq(dev->dev, irq, rotate_irq,
+-			       0, dev_name(dev->dev), dev);
+-	if (ret) {
+-		dev_err(dev->dev, "Failed to request IRQ\n");
+-
+-		return ret;
+-	}
++	dev->irq = irq;
++	dev->mixer_timeline = dma_fence_context_alloc(1);
++	init_completion(&dev->mixer_done);
+ 
+ 	dev->base = devm_platform_ioremap_resource(pdev, 0);
+ 	if (IS_ERR(dev->base))
+ 		return PTR_ERR(dev->base);
+ 
+ 	if (dev->variant->has_g2d_top) {
+-		dev->top = devm_platform_ioremap_resource(pdev, 1);
++		struct resource *res;
++
++		dev->top = devm_platform_get_and_ioremap_resource(pdev, 1, &res);
+ 		if (IS_ERR(dev->top))
+ 			return PTR_ERR(dev->top);
++		dev->has_mixer = resource_size(res) >= 0x9000;
+ 	}
+ 
+ 	if (dev->variant->has_mbus_clk) {
+@@ -848,16 +847,6 @@
+ 	snprintf(vfd->name, sizeof(vfd->name), "%s",
+ 		 rotate_video_device.name);
+ 	video_set_drvdata(vfd, dev);
+-
+-	ret = video_register_device(vfd, VFL_TYPE_VIDEO, 0);
+-	if (ret) {
+-		v4l2_err(&dev->v4l2_dev, "Failed to register video device\n");
+-
+-		goto err_v4l2;
+-	}
+-
+-	v4l2_info(&dev->v4l2_dev,
+-		  "Device registered as /dev/video%d\n", vfd->num);
+ 
+ 	dev->m2m_dev = v4l2_m2m_init(&rotate_m2m_ops);
+ 	if (IS_ERR(dev->m2m_dev)) {
+@@ -865,17 +854,27 @@
+ 			 "Failed to initialize V4L2 M2M device\n");
+ 		ret = PTR_ERR(dev->m2m_dev);
+ 
+-		goto err_video;
++		goto err_v4l2;
+ 	}
+ 
+ 	platform_set_drvdata(pdev, dev);
+-
++	ret = devm_request_irq(dev->dev, irq, rotate_irq, 0, dev_name(dev->dev), dev);
++	if (ret)
++		goto err_m2m;
+ 	pm_runtime_enable(dev->dev);
+-
+-	return 0;
+-
+-err_video:
+-	video_unregister_device(&dev->vfd);
++	ret = video_register_device(vfd, VFL_TYPE_VIDEO, 0);
++	if (ret) {
++		pm_runtime_disable(dev->dev);
++		devm_free_irq(dev->dev, irq, dev);
++		goto err_m2m;
++	}
++	v4l2_info(&dev->v4l2_dev, "Device registered as /dev/video%d%s\n",
++		  vfd->num, dev->has_mixer ? " (G2D mixer)" : "");
++
++	return 0;
++
++err_m2m:
++	v4l2_m2m_release(dev->m2m_dev);
+ err_v4l2:
+ 	v4l2_device_unregister(&dev->v4l2_dev);
+ 
+@@ -886,11 +885,17 @@
+ {
+ 	struct rotate_dev *dev = platform_get_drvdata(pdev);
+ 
++	video_unregister_device(&dev->vfd);
++	/* Let an already dispatched synchronous submit finish before shutting
++	 * down its IRQ and the shared G2D clocks.
++	 */
++	mutex_lock(&dev->dev_mutex);
++	devm_free_irq(dev->dev, dev->irq, dev);
+ 	v4l2_m2m_release(dev->m2m_dev);
+-	video_unregister_device(&dev->vfd);
+ 	v4l2_device_unregister(&dev->v4l2_dev);
+ 
+ 	pm_runtime_force_suspend(&pdev->dev);
++	mutex_unlock(&dev->dev_mutex);
+ }
+ 
+ static int rotate_runtime_resume(struct device *device)
+@@ -1022,5 +1027,6 @@
+ module_platform_driver(rotate_driver);
+ 
+ MODULE_LICENSE("GPL v2");
++MODULE_IMPORT_NS("DMA_BUF");
+ MODULE_AUTHOR("Jernej Skrabec <jernej.skrabec@siol.net>");
+ MODULE_DESCRIPTION("Allwinner DE2 rotate driver");
+diff --git a/drivers/media/platform/sunxi/sun8i-rotate/sun20i_mixer_hw.h b/drivers/media/platform/sunxi/sun8i-rotate/sun20i_mixer_hw.h
+new file mode 100644
+--- /dev/null
++++ b/drivers/media/platform/sunxi/sun8i-rotate/sun20i_mixer_hw.h
+@@ -0,0 +1,105 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef SUN20I_MIXER_HW_H
++#define SUN20I_MIXER_HW_H
++
++#include <linux/bits.h>
++#include <linux/io.h>
++#include <linux/types.h>
++#include <linux/wordpart.h>
++
++#define MIX_V0_ATTR		0x0800
++#define MIX_V0_SIZE		0x0804
++#define MIX_V0_PITCH		0x080c
++#define MIX_V0_ADDR_LO		0x0818
++#define MIX_V0_ADDR_HI		0x0828
++#define MIX_V0_WINDOW		0x082c
++
++#define MIX_UI2_ATTR		0x2000
++#define MIX_UI2_SIZE		0x2004
++#define MIX_UI2_PITCH		0x200c
++#define MIX_UI2_ADDR_LO		0x2010
++#define MIX_UI2_ADDR_HI		0x2018
++#define MIX_UI2_WINDOW		0x201c
++
++#define MIX_LAYER_ARGB_PIXEL_ALPHA	(0xff000000U | BIT(0))
++#define MIX_LAYER_PREMULTIPLIED		BIT(17)
++
++#define MIX_BLD_ENABLE		0x0400
++#define MIX_BLD_FILL0		0x0410
++#define MIX_BLD_IN_SIZE(n)	(0x0420 + 4 * (n))
++#define MIX_BLD_PREMULTIPLY	0x0440
++#define MIX_BLD_BACKGROUND	0x0444
++#define MIX_BLD_OUT_SIZE	0x0448
++#define MIX_BLD_MODE		0x044c
++#define MIX_BLD_OUT_COLOR	0x0460
++#define MIX_BLD_ROP		0x0480
++#define MIX_BLD_ROP_INDEX	0x0484
++
++#define MIX_PIPE0_FILL		BIT(0)
++#define MIX_PIPE0_ENABLE	BIT(8)
++#define MIX_PIPE1_ENABLE	BIT(9)
++#define MIX_PORTER_DUFF_DST	0x01000100
++#define MIX_PORTER_DUFF_SRC_OVER	0x03010301
++
++#define MIX_WB_FORMAT		0x3000
++#define MIX_WB_SIZE		0x3004
++#define MIX_WB_PITCH		0x3008
++#define MIX_WB_ADDR_LO		0x3014
++#define MIX_WB_ADDR_HI		0x3018
++
++/* The caller resets the mixer before each job; unused layers, scaling,
++ * offsets, colour keys and CSC are therefore disabled.
++ */
++static inline void sun20i_mixer_program(void __iomem *base,
++					dma_addr_t bottom, u32 bottom_pitch,
++					dma_addr_t top, u32 top_pitch,
++					dma_addr_t dst, u32 dst_pitch,
++					u32 width, u32 height, bool blend)
++{
++	u32 size = ((height - 1) << 16) | (width - 1);
++	u32 pipes = MIX_PIPE0_ENABLE | MIX_PIPE0_FILL;
++
++	writel(size, base + MIX_V0_SIZE);
++	writel(size, base + MIX_V0_WINDOW);
++	writel(bottom_pitch, base + MIX_V0_PITCH);
++	writel(lower_32_bits(bottom), base + MIX_V0_ADDR_LO);
++	writel(upper_32_bits(bottom) & 0xff, base + MIX_V0_ADDR_HI);
++	/* Layer mode 2 preserves RGB even at zero alpha. Mode 1 multiplies
++	 * the channels on input and cannot implement a bit-exact COPY.
++	 */
++	writel(MIX_LAYER_ARGB_PIXEL_ALPHA | (blend ? 0 : MIX_LAYER_PREMULTIPLIED),
++	       base + MIX_V0_ATTR);
++
++	if (blend) {
++		writel(size, base + MIX_UI2_SIZE);
++		writel(size, base + MIX_UI2_WINDOW);
++		writel(top_pitch, base + MIX_UI2_PITCH);
++		writel(lower_32_bits(top), base + MIX_UI2_ADDR_LO);
++		writel(upper_32_bits(top) & 0xff, base + MIX_UI2_ADDR_HI);
++		writel(MIX_LAYER_ARGB_PIXEL_ALPHA, base + MIX_UI2_ATTR);
++		writel(size, base + MIX_BLD_IN_SIZE(1));
++		pipes |= MIX_PIPE1_ENABLE;
++	}
++
++	/* Tina's mixer uses this ROP routing even for simple RGB jobs. */
++	writel(0xf0, base + MIX_BLD_ROP);
++	writel(0x41000, base + MIX_BLD_ROP_INDEX);
++	writel(0, base + MIX_BLD_FILL0);
++	writel(0, base + MIX_BLD_BACKGROUND);
++	writel(size, base + MIX_BLD_IN_SIZE(0));
++	writel(size, base + MIX_BLD_OUT_SIZE);
++	writel(blend ? 0 : BIT(0), base + MIX_BLD_PREMULTIPLY);
++	writel(blend ? 0 : BIT(0), base + MIX_BLD_OUT_COLOR);
++	/* Pipe 0 is the Porter-Duff destination, pipe 1 the source. */
++	writel(blend ? MIX_PORTER_DUFF_SRC_OVER : MIX_PORTER_DUFF_DST,
++	       base + MIX_BLD_MODE);
++	writel(pipes, base + MIX_BLD_ENABLE);
++
++	writel(0, base + MIX_WB_FORMAT);
++	writel(size, base + MIX_WB_SIZE);
++	writel(dst_pitch, base + MIX_WB_PITCH);
++	writel(lower_32_bits(dst), base + MIX_WB_ADDR_LO);
++	writel(upper_32_bits(dst) & 0xff, base + MIX_WB_ADDR_HI);
++}
++
++#endif
+diff --git a/drivers/media/platform/sunxi/sun8i-rotate/sun20i_mixer.c b/drivers/media/platform/sunxi/sun8i-rotate/sun20i_mixer.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/media/platform/sunxi/sun8i-rotate/sun20i_mixer.c
+@@ -0,0 +1,217 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/dma-buf.h>
++#include <linux/dma-fence.h>
++#include <linux/dma-resv.h>
++#include <linux/interrupt.h>
++#include <linux/io.h>
++#include <linux/module.h>
++#include <linux/pm_runtime.h>
++#include <linux/sun20i-g2d.h>
++
++#include "sun8i-rotate.h"
++#include "sun20i_mixer_hw.h"
++
++#define TOP_MIXER		BIT(0)
++#define MIX_CTL			0x100
++#define MIX_START		BIT(31)
++#define MIX_INT			0x104
++#define MIX_DONE		BIT(0)
++#define MIX_DONE_ENABLE		BIT(4)
++
++struct mixer_fence {
++	struct dma_fence base;
++	spinlock_t lock;
++};
++
++static const char *mixer_fence_name(struct dma_fence *fence)
++{
++	return "sun20i-g2d";
++}
++
++static void mixer_fence_release(struct dma_fence *fence)
++{
++	dma_fence_free(fence);
++	module_put(THIS_MODULE);
++}
++
++static const struct dma_fence_ops mixer_fence_ops = {
++	.get_driver_name = mixer_fence_name,
++	.get_timeline_name = mixer_fence_name,
++	.release = mixer_fence_release,
++};
++
++static void mixer_top_bit(struct rotate_dev *dev, u32 reg, bool enable)
++{
++	u32 value = readl(dev->top + reg);
++
++	writel(enable ? value | TOP_MIXER : value & ~TOP_MIXER, dev->top + reg);
++}
++
++bool sun20i_mixer_irq(struct rotate_dev *dev)
++{
++	if (!READ_ONCE(dev->mixer_waiting))
++		return false;
++	if (!(readl(dev->top + MIX_INT) & MIX_DONE))
++		return false;
++	writel(MIX_DONE, dev->top + MIX_INT);
++	complete(&dev->mixer_done);
++	return true;
++}
++
++static int mixer_run(struct rotate_dev *dev, const struct sun20i_g2d_job *job,
++		     dma_addr_t base)
++{
++	bool finished;
++	int ret;
++
++	ret = pm_runtime_resume_and_get(dev->dev);
++	if (ret < 0)
++		return ret;
++	mixer_top_bit(dev, G2D_TOP_SCLK_GATE, true);
++	mixer_top_bit(dev, G2D_TOP_HCLK_GATE, true);
++	mixer_top_bit(dev, G2D_TOP_AHB_RESET, false);
++	readl(dev->top + G2D_TOP_AHB_RESET);
++	mixer_top_bit(dev, G2D_TOP_AHB_RESET, true);
++
++	sun20i_mixer_program(dev->top, base + job->bottom.offset, job->bottom.pitch,
++			    base + job->top.offset, job->top.pitch,
++			    base + job->dst.offset, job->dst.pitch,
++			    job->width, job->height, job->op == SUN20I_G2D_SRC_OVER);
++	reinit_completion(&dev->mixer_done);
++	writel(MIX_DONE, dev->top + MIX_INT);
++	WRITE_ONCE(dev->mixer_waiting, true);
++	writel(MIX_DONE_ENABLE, dev->top + MIX_INT);
++	writel(MIX_START, dev->top + MIX_CTL);
++	finished = wait_for_completion_timeout(&dev->mixer_done, msecs_to_jiffies(200));
++
++	/* Quiesce the bus master before releasing the mapping, also on timeout. */
++	writel(MIX_DONE, dev->top + MIX_INT);
++	WRITE_ONCE(dev->mixer_waiting, false);
++	synchronize_irq(dev->irq);
++	mixer_top_bit(dev, G2D_TOP_AHB_RESET, false);
++	readl(dev->top + G2D_TOP_AHB_RESET);
++	mixer_top_bit(dev, G2D_TOP_HCLK_GATE, false);
++	mixer_top_bit(dev, G2D_TOP_SCLK_GATE, false);
++	pm_runtime_put(dev->dev);
++	return finished ? 0 : -ETIMEDOUT;
++}
++
++/* Validate the full pitched span. The mixer cannot walk an SG list. */
++static bool valid_rect(const struct sun20i_g2d_rect *rect, u32 width, u32 height,
++		       u64 limit, u64 *end)
++{
++	if ((rect->offset | rect->pitch) & 3 || rect->pitch < width * 4)
++		return false;
++	*end = rect->offset + (u64)(height - 1) * rect->pitch + width * 4;
++	return *end <= limit;
++}
++
++static int mixer_submit(struct rotate_dev *dev, const struct sun20i_g2d_job *job,
++			struct dma_buf *buf)
++{
++	struct dma_buf_attachment *attach;
++	struct sg_table *table;
++	struct scatterlist *sg;
++	struct mixer_fence *fence;
++	u64 bottom_end, top_end, dst_end, span = 0, needed;
++	dma_addr_t base;
++	long waited;
++	int i, ret;
++
++	if (job->op > SUN20I_G2D_SRC_OVER || job->width < 3 || job->width > 2048 ||
++	    !job->height || job->height > 2048 || job->reserved[0] || job->reserved[1])
++		return -EINVAL;
++	if (!valid_rect(&job->bottom, job->width, job->height, buf->size, &bottom_end) ||
++	    !valid_rect(&job->dst, job->width, job->height, buf->size, &dst_end) ||
++	    (job->bottom.offset < dst_end && job->dst.offset < bottom_end))
++		return -EINVAL;
++	if (job->op == SUN20I_G2D_SRC_OVER) {
++		if (!valid_rect(&job->top, job->width, job->height, buf->size, &top_end) ||
++		    (job->top.offset < dst_end && job->dst.offset < top_end))
++			return -EINVAL;
++	} else {
++		if (job->top.offset || job->top.pitch)
++			return -EINVAL;
++		top_end = 0;
++	}
++
++	attach = dma_buf_attach(buf, dev->dev);
++	if (IS_ERR(attach))
++		return PTR_ERR(attach);
++	ret = dma_resv_lock_interruptible(buf->resv, NULL);
++	if (ret)
++		goto detach;
++	waited = dma_resv_wait_timeout(buf->resv, DMA_RESV_USAGE_READ, true,
++				       msecs_to_jiffies(1000));
++	if (waited <= 0) {
++		ret = waited ? waited : -ETIMEDOUT;
++		goto unlock;
++	}
++	table = dma_buf_map_attachment(attach, DMA_BIDIRECTIONAL);
++	if (IS_ERR(table)) {
++		ret = PTR_ERR(table);
++		goto unlock;
++	}
++	base = sg_dma_address(table->sgl);
++	for_each_sgtable_dma_sg(table, sg, i) {
++		if (sg_dma_address(sg) != (u64)base + span)
++			break;
++		span += sg_dma_len(sg);
++	}
++	needed = max3(dst_end, bottom_end, top_end);
++	if (needed > span || base > DMA_BIT_MASK(40) || needed - 1 > DMA_BIT_MASK(40) - base) {
++		ret = -ERANGE;
++		goto unmap;
++	}
++	ret = dma_resv_reserve_fences(buf->resv, 1);
++	if (ret)
++		goto unmap;
++	fence = kzalloc_obj(*fence);
++	if (!fence) {
++		ret = -ENOMEM;
++		goto unmap;
++	}
++	__module_get(THIS_MODULE);
++	spin_lock_init(&fence->lock);
++	dma_fence_init(&fence->base, &mixer_fence_ops, &fence->lock,
++		       dev->mixer_timeline, ++dev->mixer_seq);
++	dma_resv_add_fence(buf->resv, &fence->base, DMA_RESV_USAGE_WRITE);
++	/* Lockless implicit-sync readers can now see the pending writeback. */
++	ret = mixer_run(dev, job, base);
++	dma_buf_unmap_attachment(attach, table, DMA_BIDIRECTIONAL);
++	if (ret)
++		dma_fence_set_error(&fence->base, ret);
++	dma_fence_signal(&fence->base);
++	dma_fence_put(&fence->base);
++	goto unlock;
++unmap:
++	dma_buf_unmap_attachment(attach, table, DMA_BIDIRECTIONAL);
++unlock:
++	dma_resv_unlock(buf->resv);
++detach:
++	dma_buf_detach(buf, attach);
++	return ret;
++}
++
++long sun20i_mixer_ioctl(struct file *file, void *priv, bool valid_prio,
++		       unsigned int cmd, void *arg)
++{
++	struct rotate_dev *dev = video_drvdata(file);
++	struct sun20i_g2d_job *job = arg;
++	struct dma_buf *buf;
++	int ret;
++
++	if (cmd != VIDIOC_SUN20I_G2D_SUBMIT || !dev->has_mixer)
++		return -ENOTTY;
++	if (!valid_prio)
++		return -EBUSY;
++	buf = dma_buf_get(job->fd);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++	if ((buf->file->f_mode & (FMODE_READ | FMODE_WRITE)) != (FMODE_READ | FMODE_WRITE))
++		ret = -EACCES;
++	else
++		ret = mixer_submit(dev, job, buf);
++	dma_buf_put(buf);
++	return ret;
++}
+diff --git a/include/uapi/linux/sun20i-g2d.h b/include/uapi/linux/sun20i-g2d.h
+new file mode 100644
+--- /dev/null
++++ b/include/uapi/linux/sun20i-g2d.h
+@@ -0,0 +1,30 @@
++/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */
++#ifndef _UAPI_LINUX_SUN20I_G2D_H
++#define _UAPI_LINUX_SUN20I_G2D_H
++
++#include <linux/videodev2.h>
++
++#define SUN20I_G2D_COPY		0
++#define SUN20I_G2D_SRC_OVER	1
++
++/* Byte offsets and pitches in one linear, read/write DMA-BUF. */
++struct sun20i_g2d_rect {
++	__u32 offset;
++	__u32 pitch;
++};
++
++/* Straight-alpha ARGB8888, top over bottom. dst must be disjoint from
++ * both sources including row padding. For COPY, top must be zero.
++ * Returns after writeback completes. All reserved fields must be zero.
++ */
++struct sun20i_g2d_job {
++	__s32 fd;
++	__u32 op, width, height;
++	struct sun20i_g2d_rect bottom, top, dst;
++	__u32 reserved[2];
++};
++
++#define VIDIOC_SUN20I_G2D_SUBMIT \
++	_IOW('V', BASE_VIDIOC_PRIVATE, struct sun20i_g2d_job)
++
++#endif

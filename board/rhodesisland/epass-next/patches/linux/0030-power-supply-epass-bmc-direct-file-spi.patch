@@ -1,0 +1,101 @@
+From: ePass contributors <epass@localhost>
+Subject: [PATCH] power: supply: exchange file frames directly over BMC SPI
+
+Upstream: Not applicable [board-specific ePass file transport]
+Signed-off-by: ePass contributors <epass@localhost>
+---
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -21,6 +21,7 @@
+ #define BMC_FILE_POLL 6
+ #define BMC_FILE_REPLY 7
+ #define BMC_FILE_SIZE 1952
++#define BMC_FILE_MAGIC 0x31465342
+ #define BMC_RESPONSE BIT(31)
+ #define BMC_BATTERY_VALID BIT(1)
+ #define BMC_CHARGING BIT(2)
+@@ -333,30 +334,64 @@
+ 	return ret ? ret : count;
+ }
+ 
++static int bmc_file_transfer(struct epass_bmc *bmc, const void *data, size_t length)
++{
++	memset(bmc->tx, 0, BMC_FRAME_SIZE);
++	put_unaligned_le32(BMC_FILE_MAGIC, bmc->tx);
++	put_unaligned_le32(1, bmc->tx + 4);
++	put_unaligned_le32(length ? get_unaligned_le32(data) : 0, bmc->tx + 8);
++	put_unaligned_le32(length ? 2 : 1, bmc->tx + 12);
++	put_unaligned_le32(bmc->epoch, bmc->tx + 16);
++	put_unaligned_le32(length, bmc->tx + 20);
++	if (length)
++		memcpy(bmc->tx + 96, data, length);
++	put_unaligned_le32(crc32_le(~0, bmc->tx, BMC_CRC_OFFSET) ^ ~0,
++			   bmc->tx + BMC_CRC_OFFSET);
++	return bmc_transfer(bmc);
++}
++
+ static ssize_t file_request_read(struct file *file, struct kobject *kobj,
+ 				const struct bin_attribute *attr, char *buf,
+ 				loff_t offset, size_t count)
+ {
+ 	struct device *dev = kobj_to_dev(kobj);
+ 	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
+-	int ret;
++	int ret = 0, attempt;
+ 	u32 length;
+ 
+ 	if (offset || count < BMC_FILE_SIZE + 4)
+ 		return -EINVAL;
+ 	mutex_lock(&bmc->lock);
+-	ret = bmc->stopping ? -ESHUTDOWN : bmc_command(bmc, BMC_FILE_POLL);
+-	if (!ret) {
+-		length = get_unaligned_le32(bmc->rx + 44);
+-		if (length > BMC_FILE_SIZE || (length && length < 4))
+-			ret = -EPROTO;
+-		else {
+-			if (length) {
+-				put_unaligned_le32(bmc->epoch, buf);
+-				memcpy(buf + 4, bmc->rx + 96, length);
++	for (attempt = 0; attempt < 3; ++attempt) {
++		if (bmc->stopping) { ret = -ESHUTDOWN; break; }
++		ret = bmc_file_transfer(bmc, NULL, 0);
++		if (ret)
++			break;
++		if (get_unaligned_le32(bmc->rx) == BMC_FILE_MAGIC) {
++			if (get_unaligned_le32(bmc->rx + 4) != 1 ||
++			    get_unaligned_le32(bmc->rx + 12) != 1 ||
++			    get_unaligned_le32(bmc->rx + BMC_CRC_OFFSET) !=
++			    (crc32_le(~0, bmc->rx, BMC_CRC_OFFSET) ^ ~0)) {
++				ret = -EBADMSG;
++				break;
++			}
++			if (get_unaligned_le32(bmc->rx + 16) != bmc->epoch) {
++				ret = -ESTALE;
++				break;
++			}
++			length = get_unaligned_le32(bmc->rx + 20);
++			if (length < 4 || length > BMC_FILE_SIZE ||
++			    !get_unaligned_le32(bmc->rx + 8) ||
++			    get_unaligned_le32(bmc->rx + 96) != get_unaligned_le32(bmc->rx + 8)) {
++				ret = -EPROTO;
++				break;
+ 			}
+-			ret = length ? length + 4 : 0;
++			put_unaligned_le32(bmc->epoch, buf);
++			memcpy(buf + 4, bmc->rx + 96, length);
++			ret = length + 4;
++			break;
+ 		}
++		usleep_range(300, 600);
+ 	}
+ 	mutex_unlock(&bmc->lock);
+ 	return ret;
+@@ -375,7 +410,7 @@
+ 	mutex_lock(&bmc->lock);
+ 	ret = bmc->stopping ? -ESHUTDOWN :
+ 		get_unaligned_le32(buf) != bmc->epoch ? -ESTALE :
+-		bmc_exchange_data(bmc, BMC_FILE_REPLY, buf + 4, count - 4);
++		bmc_file_transfer(bmc, buf + 4, count - 4);
+ 	mutex_unlock(&bmc->lock);
+ 	return ret ? ret : count;
+ }

@@ -1,0 +1,4 @@
+#!/bin/sh
+set -eu
+EPNTOOL_HOST_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+exec "$EPNTOOL_HOST_DIR/lib/epntool/venv/bin/python" "$EPNTOOL_HOST_DIR/lib/epntool/entry.py" "$@"

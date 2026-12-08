@@ -1,0 +1,39 @@
+From: ePass maintainers
+Subject: [PATCH] drm: sun4i: use layer alpha for formats without pixel alpha
+
+DE2 UI ATTR mode 0 (pixel) forces the input alpha to 0xff when the
+framebuffer format has no alpha channel. The DRM plane alpha is still
+written into LAY_GLBALPHA, but the blender never sees it: the pipe's As
+stays opaque. Mode 1 (layer) uses that globe alpha as As, which is what
+src-over between the VI and UI pipes actually mixes.
+
+Formats that carry a pixel alpha keep the previous choice: pixel mode
+when the plane is opaque, combined mode otherwise. C8 counts as one of
+them: DRM does not mark it has_alpha, but the palette entries are ARGB
+and that per-entry alpha is the pixel alpha.
+
+diff --git a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+--- a/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
++++ b/drivers/gpu/drm/sun4i/sun8i_ui_layer.c
+@@ -61,9 +61,18 @@ static void sun8i_ui_layer_update_attrib
+ 	sun8i_mixer_drm_format_to_hw(fmt->format, &hw_fmt);
+ 
+ 	val = SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA(state->alpha >> 8);
+-	val |= (state->alpha == DRM_BLEND_ALPHA_OPAQUE) ?
+-		SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_PIXEL :
+-		SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_COMBINED;
++	/*
++	 * Formats without pixel alpha (RGB565) must use the layer globe
++	 * alpha. PIXEL mode forces As to 0xff for those formats, so the
++	 * DRM plane alpha never reaches the blender. C8 is not marked
++	 * has_alpha, but its palette entries are ARGB.
++	 */
++	if (fmt->has_alpha || fmt->format == DRM_FORMAT_C8)
++		val |= (state->alpha == DRM_BLEND_ALPHA_OPAQUE) ?
++			SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_PIXEL :
++			SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_COMBINED;
++	else
++		val |= SUN8I_MIXER_CHAN_UI_LAYER_ATTR_ALPHA_MODE_LAYER;
+ 	val |= hw_fmt << SUN8I_MIXER_CHAN_UI_LAYER_ATTR_FBFMT_OFFSET;
+ 	val |= SUN8I_MIXER_CHAN_UI_LAYER_ATTR_EN;
+ 
