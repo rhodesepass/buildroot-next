@@ -33,3 +33,8 @@ define EPASS_DRM_APP_INSTALL_TARGET_CMDS
 endef
 
 $(eval $(cmake-package))
+
+# Font role paths are resolved during configuration.
+ifeq ($(BR2_PACKAGE_EPASS_DRM_APP),y)
+$(EPASS_DRM_APP_TARGET_CONFIGURE): $(EPASS_FONTS_TARGET_INSTALL_STAGING)
+endif

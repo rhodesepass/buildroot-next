@@ -45,3 +45,8 @@ define EPASS_APPLICATIONS_INSTALL_TARGET_CMDS
 endef
 
 $(eval $(cmake-package))
+
+# Font role paths are resolved during configuration.
+ifeq ($(BR2_PACKAGE_EPASS_APPLICATIONS),y)
+$(EPASS_APPLICATIONS_TARGET_CONFIGURE): $(EPASS_FONTS_TARGET_INSTALL_STAGING)
+endif

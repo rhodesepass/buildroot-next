@@ -13,7 +13,7 @@ EPASS_IME_DATA_DEPENDENCIES = epass-fonts host-python-fonttools
 define EPASS_IME_DATA_BUILD_CMDS
 	$(HOST_DIR)/bin/python3 $(EPASS_IME_DATA_PKGDIR)/compile.py \
 		$(@D)/pinyin_simp.dict.yaml $(EPASS_IME_DATA_PKGDIR)/arknights.tsv \
-		$(TARGET_DIR)/usr/share/fonts/epass/SourceHanSansSC-Regular.otf $(@D)/words.bin
+		"$(TARGET_DIR)$$(sed -n 's/^font_body=//p' $(STAGING_DIR)/usr/lib/pkgconfig/epass-fonts.pc)" $(@D)/words.bin
 endef
 
 define EPASS_IME_DATA_INSTALL_TARGET_CMDS
@@ -23,3 +23,8 @@ define EPASS_IME_DATA_INSTALL_TARGET_CMDS
 endef
 
 $(eval $(generic-package))
+
+# The IME dictionary is filtered against the actual installed body font.
+ifeq ($(BR2_PACKAGE_EPASS_IME_DATA),y)
+$(EPASS_IME_DATA_TARGET_BUILD): $(EPASS_FONTS_TARGET_INSTALL_TARGET)
+endif
