@@ -113,19 +113,40 @@ def make_spl_fel(src, out):
     out.write_bytes(bytes(d))
 
 
-def wait_for_fel(timeout=20):
+def check_fel(port, generation=None):
+    if unique_fel_port() != port:
+        raise RuntimeError("FEL 设备位置已变化，停止烧录")
+    current = (port / "devnum").read_text().strip()
+    if generation is not None and current != generation:
+        raise RuntimeError("FEL 设备重新枚举，停止本次操作")
+    if not d1_fel_present():
+        raise RuntimeError(f"{port.name}：xfel 未确认设备为 D1/F133")
+    if unique_fel_port() != port or (port / "devnum").read_text().strip() != current:
+        raise RuntimeError("FEL 探测期间设备已变化，停止烧录")
+    return current
+
+
+def wait_for_fel(timeout=20, expected=None):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if subprocess.run(["xfel", "version"], capture_output=True).returncode == 0:
-            return
+        ports = [p for p in USB_DEVICES.iterdir() if usb_id(p) == FEL_USB_ID]
+        if len(ports) > 1:
+            raise RuntimeError("检测到多个 FEL 设备，停止烧录")
+        if ports:
+            port = ports[0]
+            if expected is not None and port != expected:
+                raise RuntimeError("FEL 设备位置已变化，停止烧录")
+            if usb_accessible(port):
+                return port, check_fel(port)
         time.sleep(0.4)
     sys.exit("no FEL device -- hold the FEL button and power-cycle the board")
 
 
 def d1_fel_present():
     result = subprocess.run(["xfel", "version"], capture_output=True, text=True, timeout=5)
-    return result.returncode == 0 and any(
-        marker in result.stdout.upper() for marker in ("D1", "F133", "0000000018590000"))
+    return result.returncode == 0 and bool(re.search(
+        r"(?<![A-Z0-9])(?:D1S?|F133|(?:0X)?0000000018590000)(?![A-Z0-9])",
+        result.stdout, re.IGNORECASE))
 
 
 def wait_for_dfu(port, timeout=120):
@@ -289,17 +310,28 @@ def prepare(args):
             app = helper.validate_firmware(args.esp_image, role="app")
         if args.esp_bootloader:
             bootloader = helper.validate_firmware(args.esp_bootloader, role="bootloader")
-        if args.initial_model is not None:
-            table, _, _ = helper.initial_layout(args.esp_bootloader)
-            helper.initial_model_image(table, args.initial_model, args.esp_bootloader)
+            initial = helper.startup_layout(args.esp_bootloader, check_logo=bool(args.boot_logo),
+                                            required=args.factory or args.initial_model is not None)
+            args.can_initialize = initial is not None
+            if initial:
+                table, slots, _, _, _ = initial
+                helper.prepare_images(slots, 0, args.esp_image, args.esp_bootloader, (app, bootloader))
+                if args.initial_model is not None:
+                    helper.initial_model_image(table, args.initial_model, args.esp_bootloader)
         if args.factory:
-            _, slots, _, _, _ = helper.factory_layout(args.esp_bootloader, check_logo=True)
-            helper.prepare_images(slots, 0, args.esp_image, args.esp_bootloader, (app, bootloader))
             helper.logo_for_app(app, logo)
     if args.system:
         if (args.images / "srgnboot.bin").read_bytes()[4:12] != b"eGON.BT0":
             raise ValueError("srgnboot.bin 缺少 eGON.BT0 头")
     return stages
+
+
+def initialization_report(args):
+    if not args.esp_bootloader:
+        return "保留 bootloader，仅支持已有分区布局的 ESP"
+    if args.can_initialize:
+        return "ESP 首刷文件已核对，空片将选择 ota_0，已有布局沿用设备选槽"
+    return "ESP 首刷文件不齐，仅支持已有分区布局，空片将停止写入"
 
 
 def snapshot(args, stages, directory):
@@ -479,9 +511,9 @@ def finish_fel(port, images, timeout, bridge_bin=None, *, nand_recovery=False):
                     raise ValueError(f"缺少 uopbridge 镜像：{bridge}；使用 --bridge-bin 指定")
                 if not shutil.which("xfel"):
                     raise ValueError("缺少 xfel，无法从 D1s FEL 加载 USB 桥")
-                if not d1_fel_present():
-                    raise RuntimeError(f"{port.name}：xfel 未确认设备为 D1/F133")
+                check_fel(port, generation)
                 subprocess.run(["xfel", "write", hex(SPL_ADDR), str(bridge)], check=True, timeout=5)
+                check_fel(port, generation)
                 subprocess.run(["xfel", "exec", hex(SPL_ADDR)], capture_output=True, timeout=5)
                 injected = generation
         elif kind == BRIDGE_USB_ID and is_bridge_device(port) and usb_accessible(port):
@@ -575,11 +607,12 @@ def flash_touch(args, port, *, erase_only=False):
 def flash_peripherals(args):
     if not bridge_present():
         print("请让 D1s 重新进入 FEL，将加载 uopbridge（不操作串口 RTS/DTR 复位 D1s）。", flush=True)
-        wait_for_fel(args.timeout)
-        port = unique_fel_port()
-        if getattr(args, "usb_location", port.name) != port.name or not d1_fel_present():
+        port, generation = wait_for_fel(args.timeout)
+        if getattr(args, "usb_location", port.name) != port.name:
             raise RuntimeError("外设桥加载前未在目标端口确认 D1/F133")
+        args.usb_location = port.name
         run("xfel", "write", hex(SPL_ADDR), str(args.bridge_bin))
+        check_fel(port, generation)
         # USB ownership changes inside exec, so its return code cannot prove boot success.
         subprocess.run(["xfel", "exec", hex(SPL_ADDR)])
         deadline = time.monotonic() + args.timeout
@@ -656,6 +689,8 @@ def run_flash(ap, args, directory):
             print(f"擦除用户数据：wipe={args.wipe}, scrub={args.scrub}")
         if stages:
             print(dfu_exit_plan(args))
+        if args.esp:
+            print(initialization_report(args))
         if args.esp or args.boot_logo:
             print(f"外设桥：{args.bridge_bin}")
         if args.factory:
@@ -680,8 +715,7 @@ def run_flash(ap, args, directory):
     else:
         port = bridge_device()
         if port is None:
-            wait_for_fel(args.timeout)
-            port = unique_fel_port()
+            port, _ = wait_for_fel(args.timeout)
     if args.factory:
         args.usb_location = port.name
     if args.esp or args.boot_logo:
@@ -739,18 +773,21 @@ def flash_usb(args, stages):
         make_spl_fel(img / "srgnboot.bin", work / "srgnboot-fel.bin")
 
         print(f"刷写 NAND, DFU {args.dfu_speed.upper()}, flags={flags:#04x}")
-        wait_for_fel(args.timeout)
-        port = unique_fel_port()
-        if getattr(args, "usb_location", port.name) != port.name:
-            raise RuntimeError("FEL 设备位置已变化，停止烧录")
+        location = getattr(args, "usb_location", None)
+        port, generation = wait_for_fel(args.timeout, USB_DEVICES / location if location else None)
         run("xfel", "write", hex(SPL_ADDR), str(work / "srgnboot-fel.bin"))
+        check_fel(port, generation)
         run("xfel", "exec", hex(SPL_ADDR))
-        wait_for_fel(timeout=10)
+        # The SPL may leave and re-enter FEL. Only that transition permits a
+        # new USB address, and the physical port and SoC must still match.
+        _, generation = wait_for_fel(timeout=10, expected=port)
         run("xfel", "write", hex(MSTM_ADDR), str(work / "mailbox.bin"))
         if args.ram_bridge:
             path = work / "bridge.bin"
             path.write_bytes(args.ram_bridge)
+            check_fel(port, generation)
             run("xfel", "write", hex(BRIDGE_ADDR), str(path))
+        check_fel(port, generation)
         run("xfel", "exec", hex(FEL_MAINTENANCE_ENTRY))
 
     location = port.name

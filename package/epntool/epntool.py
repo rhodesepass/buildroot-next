@@ -595,18 +595,37 @@ def bridge_image(args, images=None):
 
 
 async def load_bridge(args, image):
-    await ensure_fel(args)
-    await inject_bridge(backend("flash"), image, args.timeout)
+    usb = backend("flash")
+    target = flash_target(usb)
+    if target and target[1]:
+        raise RuntimeError("在 FEL 注入前已发现 uopbridge，请断开正在运行桥接的设备")
+    if args.serial and (target or args.manual_fel or args.via != "usb"):
+        raise RuntimeError("指定 --serial 时需通过 --via usb 从 APP 模式请求 FEL")
+    port = target[0] if target else None
+    if not target and args.via == "usb" and not args.manual_fel:
+        port = fel_app_port(usb, args.serial)
+        if port is None:
+            raise RuntimeError("未发现目标 APP USB 设备")
+        await asyncio.to_thread(request_usb_fel, argparse.Namespace(usb_port=port, serial=args.serial,
+                                                                    timeout=args.timeout))
+    else:
+        await ensure_fel(args)
+    await inject_bridge(usb, image, args.timeout, port)
 
 
-async def inject_bridge(usb, image, timeout):
+async def inject_bridge(usb, image, timeout, port):
     if usb.bridge_present():
         raise RuntimeError("在 FEL 注入前已发现 uopbridge，请断开正在运行桥接的设备")
-    subprocess.run(["xfel", "write", "0x20000", str(image)], check=True)
-    subprocess.run(["xfel", "exec", "0x20000"], capture_output=True)
+    port, generation = await asyncio.to_thread(usb.wait_for_fel, timeout, port)
+    subprocess.run(["xfel", "write", hex(usb.SPL_ADDR), str(image)], check=True, timeout=timeout)
+    await asyncio.to_thread(usb.check_fel, port, generation)
+    subprocess.run(["xfel", "exec", hex(usb.SPL_ADDR)], capture_output=True, timeout=timeout)
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if usb.bridge_present():
+        bridge = usb.bridge_device()
+        if bridge:
+            if bridge != port:
+                raise RuntimeError("uopbridge 不在原 FEL 端口，停止操作")
             return
         await asyncio.sleep(.2)
     raise TimeoutError("uopbridge 未枚举，注入结果未确认")
@@ -684,6 +703,8 @@ async def flash_snapshot(args, source, usb, options, stages):
     contents = {source / file.relative_to(images): file.read_bytes() for file in files}
     verify_release(source, contents.keys(), contents=contents)
     del contents
+    if options.esp:
+        print(usb.initialization_report(options))
     bootloader = "及 bootloader" if options.esp_bootloader else ""
     if stages:
         print(f"USB DFU 写入 {' / '.join(name for name, _ in stages)}（{options.dfu_speed.upper()}）")
@@ -769,7 +790,7 @@ async def flash_snapshot(args, source, usb, options, stages):
             if flash_target(usb) != (port, False):
                 raise RuntimeError("FEL 设备位置已变化，停止烧录")
         if not direct and (stages or not bridge_running):
-            await inject_bridge(usb, options.bridge_bin, args.timeout)
+            await inject_bridge(usb, options.bridge_bin, args.timeout, port)
         await wait_flash_usb(usb, port, usb.BRIDGE_USB_ID, "外设烧录 USB 桥", args.timeout)
         options.esp_port = await wait_flash_cdc(usb, args.port, args.timeout)
         if usb.bridge_device() != port:
@@ -811,7 +832,7 @@ async def set_usb_model(args, usb, port, bridge):
     await wait_flash_usb(usb, port, usb.FEL_USB_ID, "D1s FEL", args.timeout)
     if flash_target(usb) != (port, False):
         raise RuntimeError("型号已保存，FEL 位置变化，未重启 BMC")
-    await inject_bridge(usb, bridge, args.timeout)
+    await inject_bridge(usb, bridge, args.timeout, port)
     await wait_flash_usb(usb, port, usb.BRIDGE_USB_ID, "uopbridge USB 桥", args.timeout)
     if usb.bridge_device() != port:
         raise RuntimeError("型号已保存，USB 桥位置变化，未重启 BMC")
@@ -914,6 +935,78 @@ def ota_options(args, images, module):
     if args.action == "ota-wifi" and args.ssid is not None and args.psk is not None:
         module.client.wifi_command(args.ssid, args.psk)
     return result
+
+
+def ota_fields(reply):
+    fields = {}
+    for item in reply.split():
+        key, _, value = item.partition("=")
+        if not key or key in fields or not re.fullmatch(r"[0-9]{1,10}", value) or int(value) > 0xffffffff:
+            raise RuntimeError("OTA 状态字段无效，停止操作")
+        fields[key] = int(value)
+    required = {"pending", "requested", "stage", "state", "session", "ack", "consumed",
+                "durable", "error", "bmc_staged", "bmc_committed"}
+    if set(fields) not in (required, required | {"repair", "finished"}):
+        raise RuntimeError("OTA 状态不完整或格式未知，停止操作")
+    return fields
+
+
+def ota_committed(fields, args):
+    """Require the END of this framed transfer, never an unframed HTTP staging slot."""
+    bmc = int(args.target != "system")
+    expected = {"stage": 3 if args.target == "bmc" else 2, "state": 4, "error": 0,
+                "session": args.session, "ack": 2 + (args.size + 2015) // 2016,
+                "consumed": args.size, "durable": args.size, "bmc_staged": bmc}
+    if fields.get("repair", 0) or any(fields[k] != v for k, v in expected.items()):
+        raise RuntimeError("OTA 目标、会话或 END 回执不符，或仍需修复分区，停止操作")
+    state = fields["pending"], fields["requested"], fields["bmc_committed"]
+    if state == (1, 1, 0) and not fields.get("finished", 0):
+        return False
+    if state == (0, 0, bmc) and fields.get("finished", bmc) == 1:
+        return True
+    raise RuntimeError("OTA 提交状态不一致，停止操作")
+
+
+async def ota_recover(args):
+    query = args.action == "ota-status"
+    if not query:
+        limit = 0x180000 if args.target == "bmc" else 28 << 20
+        if not (0 < args.session <= 0xffffffff and 0 < args.size <= limit):
+            raise ValueError("需要本轮 END 回执的正整数会话号和有效字节数")
+    async with connect_device(args) as client:
+        owner = client.device_id
+        if not owner or not re.fullmatch(r"[0-9a-f]{12}", owner) or (
+                args.device_id and owner != args.device_id.lower()):
+            raise RuntimeError("已认证的设备 ID 与预期不符，停止操作")
+
+        async def inspect():
+            reply = await control(client, "ota-status", args.timeout)
+            return ota_fields(reply)
+
+        fields = await inspect()
+        if query:
+            print(json.dumps({"device_id": owner, **fields}, ensure_ascii=False, indent=2))
+            return
+        committed = ota_committed(fields, args)
+        if args.action == "ota-finish":
+            if not committed:
+                try:
+                    await control(client, "ota-finish", args.timeout)
+                    committed = ota_committed(await inspect(), args)
+                except Exception as error:
+                    raise RuntimeError("提交结果未知，请用 ota-status 查询同一设备，不要重新上传") from error
+                if not committed:
+                    raise RuntimeError("尚未确认提交，请用 ota-status 查询同一设备，不要重新上传")
+            print("已提交待重启，请用 ota-reboot 加原 END 回执" if args.target != "system"
+                  else "系统更新已提交，请用 boot 启动原设备")
+            return
+        if args.action != "ota-reboot" or args.target == "system" or not committed:
+            raise RuntimeError("没有已提交待重启的 BMC 更新，未发送重启命令")
+        try:
+            await control(client, "ota-reboot", args.timeout)
+        except Exception as error:
+            raise RuntimeError("已提交，已请求但未确认重启。请重新连接并核对运行版本，不要重发或重新上传") from error
+        print("已确认重启请求，请重新连接并核对运行版本")
 
 
 async def ota(args):
@@ -1209,6 +1302,8 @@ async def dispatch(args):
         await model_set(args)
     elif args.action in ("ota-ble", "ota-wifi"):
         await ota(args)
+    elif args.action in ("ota-status", "ota-finish", "ota-reboot"):
+        await ota_recover(args)
     elif args.action == "wifi":
         await wifi(args)
     elif args.action == "logo":
@@ -1294,6 +1389,18 @@ def parser():
     erase.add_argument("--dry-run", action="store_true", help="仅检查擦除工具并预览范围，不连接设备")
     erase.add_argument("--usb-port", type=usb_port_path, metavar="PORT", help="指定原 USB 物理端口")
     erase.add_argument("--timeout", type=float, default=120, help="每次 USB 切换和外设操作的超时秒数")
+    for name, description in (("ota-status", "通过蓝牙查询 OTA 会话和提交状态"),
+                              ("ota-finish", "确认同一设备的分帧 OTA 提交"),
+                              ("ota-reboot", "重启已提交的分帧 BMC 更新")):
+        command = commands.add_parser(name, help=description)
+        command.add_argument("--mac", "--address", help="BLE 地址，省略时交互选择")
+        command.add_argument("--timeout", type=float, default=30)
+        command.add_argument("--device-id", required=name != "ota-status", help="本轮 OTA 的 12 位十六进制设备 ID")
+        if name != "ota-status":
+            choices = ("bmc", "combined") if name == "ota-reboot" else ("bmc", "combined", "system")
+            command.add_argument("--target", required=True, choices=choices, help="本轮更新的目标组合")
+            command.add_argument("--session", required=True, type=int, help="最后一份 END 回执的十进制会话号")
+            command.add_argument("--size", required=True, type=int, help="最后一份 END 回执的镜像字节数")
     for name in ("flash", "ota-ble", "ota-wifi", "monitor", "uop", "info", "scan", "pair",
                  "doctor", "fel", "boot", "reset", "wifi", "verify", "sync-apps"):
         command = commands.add_parser(name, aliases=["rescue"] if name == "flash" else [])
@@ -1447,7 +1554,8 @@ async def guarded_dispatch(args):
             or getattr(args, "logo_action", None) == "encode"):
         return await dispatch(args)
     from epntool_device import operation_lock
-    ble_only = args.action in ("info", "monitor", "boot", "reset", "fel", "wifi", "sync-time") and getattr(args, "via", "ble") == "ble"
+    ble_only = (args.action in ("info", "monitor", "boot", "reset", "fel", "wifi", "sync-time",
+                                "ota-status", "ota-finish", "ota-reboot") and getattr(args, "via", "ble") == "ble")
     if ble_only:
         return await dispatch(args)
     with operation_lock():

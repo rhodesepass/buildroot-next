@@ -190,6 +190,32 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             await ota.update_transaction(Updater(), types.SimpleNamespace(boot=True), [(b'app', 7), (b'boot', 1)])
         self.assertEqual(events, ['ota-bmc', 7, 'ota', 1, 'ota-finish', 'ota-reboot'])
 
+    async def test_lost_finish_keeps_the_last_receipt_and_never_restarts(self):
+        import contextlib
+        import io
+        events = []
+
+        class Updater:
+            client = types.SimpleNamespace(device_id="aabbccddeeff")
+
+            async def control(self, command):
+                events.append(command)
+                if command == "ota-finish":
+                    raise TimeoutError("lost")
+
+            async def wait_stage(self, stage):
+                pass
+
+            async def upload(self, data, target):
+                events.append(target)
+                return 82 if target == 7 else 99
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError, "提交结果未知.*ota-status.*不要重新上传"):
+                await ota.update_transaction(Updater(), types.SimpleNamespace(boot=True), [(b'app', 7), (b'boot', 1)])
+        self.assertEqual(events, ["ota-bmc", 7, "ota", 1, "ota-finish"])
+        self.assertIn("--device-id aabbccddeeff --target combined --session 99 --size 4", output.getvalue())
+
     async def test_bmc_no_boot_only_commits(self):
         events = []
         class Updater:

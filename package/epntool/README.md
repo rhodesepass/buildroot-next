@@ -168,6 +168,10 @@ Electric Pass 或 Quick Start 任一正常模式后，刷写流程即完成。�
 串口 RTS/DTR 控制 APP；BMC 烧录复用 uopbridge 专用 ESP 复位/下载线路。
 APP 镜像错误导致 BLE FEL 控制不可用时，停止并报告错误，不继续刷外设。
 
+每次进入 FEL 时，工具都会重新确认 D1/F133 芯片与原 USB 端口。单个 FEL 阶段中 USB 设备重新枚举时会停止写入。请保持原 USB 线连接，排除多台设备同时进入 FEL 的情况，核对目标后再继续。
+
+普通 USB 桥进入 ESP 下载模式后，如果在首次写入前连接或切换波特率失败，工具只会向同一端口、同一次枚举的原桥请求恢复启动。请检查设备重新上线及运行版本。若已经开始写入或回读失败，保持供电并用原桥修复。
+
 ## OTA
 
 ```sh
@@ -191,6 +195,20 @@ rootfs 内容变化后旧 upper 被隔离，用户数据和已装包独立保留
 正常启动后可用 `epntool ota-wifi --via usb --ap --bmc --no-boot --no-rootfs`
 只更新 BMC。主机直传 ESP 备用槽，校验成功后才提交。D1s 保持运行至重启。
 齿轮救援已存在未完成的分帧传输时，用 `epntool ota-ble --bmc --no-boot --no-rootfs` 恢复。
+
+### 分帧 OTA 提交确认和延迟重启
+
+操作前记录已配对设备的 ID 和本轮命令打印的最后一份 END 回执。会话号用十进制。`bmc` 表示只更新 BMC，`system` 表示只更新 NAND，`combined` 表示组合更新。组合更新使用最后一份 NAND 镜像的会话号和长度。将下例中的变量替换为本轮记录。
+
+```sh
+epntool ota-status --mac "$BLE" --device-id "$ID"
+```
+
+- 若 `ota-finish` 超时，提交结果未知。先核对设备 ID、会话、目标和持久化字节数。仅当同一轮 END 已完成且仍待提交时，执行 `epntool ota-finish --mac "$BLE" --device-id "$ID" --target "$TARGET" --session "$SESSION" --size "$BYTES"`。如果设备已经提交，工具只查询，不再提交。
+- 若使用 `--no-reboot` 或已确认 BMC 提交，执行 `epntool ota-reboot --mac "$BLE" --device-id "$ID" --target "$TARGET" --session "$SESSION" --size "$BYTES"`。纯系统更新提交后使用 `epntool boot --mac "$BLE"`。
+- 若重启回复丢失，设备可能已启动。重新连接并核对运行版本和槽位，避免重复发送重启或重新上传。状态不全、会话不同、需要修复其他分区时，工具停止操作。
+
+仅通过 Wi-Fi 直传 ESP 备用槽时，没有分帧 END 回执。请通过原 Wi-Fi 固件接口检查暂存和运行槽，按该接口的独立流程处理。
 
 BLE OTA 的 `--att-payload` 默认 20。已确认协商 MTU 为 247 时可用
 `epntool ota-ble --att-payload 224`。工具按带应答写入的协商 MTU 扣除

@@ -178,7 +178,7 @@ async def erase(args):
     await asyncio.to_thread(erase_nand, usb, port, worker, sid)
     if fel_sid(usb, port) != sid:
         raise RuntimeError("加载桥前 D1s SID 已变化")
-    await tool.inject_bridge(usb, bridge, args.timeout)
+    await tool.inject_bridge(usb, bridge, args.timeout, port)
     await tool.wait_flash_usb(usb, port, usb.BRIDGE_USB_ID, "uopbridge", args.timeout)
     cdc = await tool.wait_flash_cdc(usb, None, args.timeout)
     await asyncio.to_thread(erase_peripherals, usb, port, cdc, args)

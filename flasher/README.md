@@ -52,8 +52,15 @@ ESP 已有分区表时，工具更新活动应用槽，保留分区表、OTA 选
 完整刷写 opensbi、boot、rootfs 并同时更新 ESP 时，先核对镜像、分区表和 OTA 选槽数据，
 再清除上次 OTA 遗留的 `app_ota/pending`。该操作只把置位的 U8 键标为已删除，
 不擦除 NVS 扇区，并回读整个 NVS 核对差异。仅刷 BMC、Logo 或部分 NAND 时保留此标志。
-分区表扇区全为 FF 时，同时选择 ESP 应用和 bootloader 即可首刷。工具使用发布包的
-`partition-table.bin` 和 `ota_data_initial.bin`，完成镜像回读后写入分区表。
+分区表扇区全为 FF 时，首刷必须同时提供 ESP 应用、bootloader 及同目录的
+`partition-table.bin` 和 `ota_data_initial.bin`，初始选槽必须指向 `ota_0`。
+文件齐全时工具会在请求下载前预检，完成镜像回读后才写入分区表。
+缺少初始文件时，普通更新仅适用于已有布局的设备。空片会在写入前停止。
+
+每次进入 FEL 时，工具都会重新确认 D1/F133 芯片与原 USB 端口。单个 FEL 阶段中 USB 设备重新枚举时会停止写入。请保持原 USB 线连接，排除多台设备同时进入 FEL 的情况，核对目标后再继续。
+
+普通 USB 桥进入 ESP 下载模式后，如果在首次写入前连接或切换波特率失败，工具只会向同一端口、同一次枚举的原桥请求恢复启动。请检查设备重新上线及运行版本。若已经开始写入或回读失败，保持供电并用原桥修复。
+
 空片及出厂全擦可加 `--initial-model "ArkEPassNext R0.6"`。工具从发布分区表获取 NVS 范围，使用 ESP-IDF 的 `esp_idf_nvs_partition_gen` 生成 `bootinfo/model` 并回读。已有设备沿用原 NVS。如需对已有设备单独设置型号，使用 `epntool model set "ArkEPassNext R0.6"`，或在升级命令中加 `epntool flash` 的 `--model` 参数。
 
 上层 `epntool flash` 默认同时写入 ESP 的发布 Logo。直接调用此脚本时可用
@@ -145,6 +152,8 @@ ESP 重启后原 Wi-Fi/token 失效，重新通过 BLE 配网后，可使用
 ## rootfs 和用户软件
 
 `rootfs` 目标写只读 UBI 镜像。换版时 preinit 隔离 `/overlay/system/current` 中的旧修改，保留 `/overlay/persist` 与 `/overlay/packages`。用 `epntool package list` 了解各应用的来源与实际选用版本。独立应用和组件由 Linux 上的 apk-tools 3 安装，固件维护环境不操作用户目录。
+
+分帧更新可通过已配对的 `epntool ota-status` 独立核对设备状态。请保存最后一份 END 回执。若提交回复丢失，先确认原设备的会话和目标，再使用 `epntool ota-finish` 确认提交。已提交但未重启的 BMC 更新可通过 `epntool ota-reboot` 恢复。命令参数见 [epntool 的分帧 OTA 说明](../package/epntool/README.md#分帧-ota-提交确认和延迟重启)。直传 ESP 备用槽使用独立 Wi-Fi 固件接口。
 
 ## 验证
 

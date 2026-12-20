@@ -302,6 +302,32 @@ class CommandTest(unittest.TestCase):
                 asyncio.run(epntool.load_bridge(args, self.images / "uopbridge/bridge-srgncity.bin"))
         run.assert_not_called()
 
+    def test_fel_injection_pins_chip_generation_and_return_port(self):
+        port = self.root / "1-1"
+        for failure in ("chip", "generation", "bridge", None):
+            with self.subTest(failure=failure):
+                usb = Mock(SPL_ADDR=0x20000)
+                usb.bridge_present.return_value = False
+                usb.wait_for_fel.return_value = (port, "12")
+                if failure == "chip":
+                    usb.wait_for_fel.side_effect = RuntimeError("chip")
+                if failure == "generation":
+                    usb.check_fel.side_effect = RuntimeError("generation")
+                usb.bridge_device.return_value = self.root / "1-2" if failure == "bridge" else port
+                with patch.object(epntool.subprocess, "run") as run:
+                    operation = epntool.inject_bridge(usb, self.images / "bridge", 3, port)
+                    if failure:
+                        with self.assertRaises(RuntimeError):
+                            asyncio.run(operation)
+                    else:
+                        asyncio.run(operation)
+                    usb.wait_for_fel.assert_called_once_with(3, port)
+                    if failure != "chip":
+                        usb.check_fel.assert_called_once_with(port, "12")
+                    self.assertEqual([c.args[0][1] for c in run.call_args_list],
+                                     [] if failure == "chip" else ["write"] if failure == "generation"
+                                     else ["write", "exec"])
+
     def test_uop_uses_the_buildroot_bridge(self):
         self.assertEqual(epntool.bridge_image(self.args("uop")), self.images / "uopbridge/bridge-srgncity.bin")
 

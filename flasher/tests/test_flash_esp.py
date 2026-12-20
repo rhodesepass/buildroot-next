@@ -278,7 +278,10 @@ class FlashEspTests(unittest.TestCase):
                 modules = {"esptool": api, "esptool.targets": ModuleType("esptool.targets"),
                            "esptool.targets.esp32c3": target}
                 bridge = modules["flash"] = ModuleType("flash")
-                port = Path("/sys/bus/usb/devices/1-2")
+                tmp = tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                port = Path(tmp.name)
+                (port / "devnum").write_text("7")
                 bridge.bridge_device = Mock(return_value=port)
                 bridge.bridge_serial_device = Mock(return_value=port.resolve())
                 bridge.bridge_control = Mock()
@@ -301,6 +304,67 @@ class FlashEspTests(unittest.TestCase):
                     expected.append(call(port, 0x53, 0x4550, 2))
                 self.assertEqual(bridge.bridge_control.call_args_list, expected)
                 self.assertEqual(api.write_flash.call_args.args[1], [(0x1A0000, b"APP")])
+                esp._port.close.assert_called_once()
+
+    def test_optional_initial_layout_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            boot = Path(tmp) / "bootloader.bin"
+            self.assertIsNone(flash_esp.startup_layout(boot, check_logo=False))
+            with self.assertRaisesRegex(FileNotFoundError, "partition-table.bin"):
+                flash_esp.startup_layout(boot, check_logo=False, required=True)
+            boot.with_name("partition-table.bin").write_bytes(table(*self.entries))
+            self.assertIsNone(flash_esp.startup_layout(boot, check_logo=False))
+            with self.assertRaisesRegex(FileNotFoundError, "ota_data_initial.bin"):
+                flash_esp.startup_layout(boot, check_logo=False, required=True)
+            initial = boot.with_name("ota_data_initial.bin")
+            initial.write_bytes(metadata(3, 4))
+            with self.assertRaisesRegex(ValueError, "ota_0"):
+                flash_esp.startup_layout(boot, check_logo=False)
+            initial.write_bytes(metadata(None, None))
+            self.assertEqual(flash_esp.startup_layout(boot, check_logo=False)[0], table(*self.entries))
+            boot.with_name("partition-table.bin").write_bytes(b"broken")
+            with self.assertRaisesRegex(ValueError, "分区表"):
+                flash_esp.startup_layout(boot, check_logo=False)
+
+    def test_early_failure_resets_only_unwritten_original_bridge(self):
+        for reason in ("baud", "changed", "moved", "blank", "write"):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as tmp:
+                port = Path(tmp)
+                gen = port / "devnum"
+                gen.write_text("7")
+                args = SimpleNamespace(port="test", baud=500000, connect_mode="no-reset",
+                                       app="app.bin", bootloader=port / "boot.bin" if reason == "blank" else None,
+                                       after="no-reset", usb_bridge=True, usb_location=port.name)
+                esp = Mock()
+                esp.run_stub.return_value = esp
+                bridge = ModuleType("flash")
+                bridge.bridge_device = Mock(return_value=port)
+                bridge.bridge_serial_device = Mock(return_value=port.resolve())
+                bridge.bridge_control = Mock()
+                def baud(_):
+                    if reason == "changed":
+                        gen.write_text("8")
+                    if reason == "moved":
+                        bridge.bridge_serial_device.return_value = port / "other"
+                    if reason not in ("blank", "write"):
+                        raise OSError("baud")
+                esp.change_baud.side_effect = baud
+                api = ModuleType("esptool")
+                api.attach_flash = Mock()
+                api.write_flash = Mock(side_effect=OSError("write"))
+                api.read_flash = Mock(side_effect=([b"\xff" * 4096] if reason == "blank" else
+                                                  [table(*self.entries), metadata(3, 4)]))
+                target = ModuleType("esptool.targets.esp32c3")
+                target.ESP32C3ROM = Mock(return_value=esp)
+                modules = {"esptool": api, "esptool.targets": ModuleType("esptool.targets"),
+                           "esptool.targets.esp32c3": target, "flash": bridge}
+                message = "空白 ESP" if reason == "blank" else ("write" if reason == "write" else "baud")
+                with patch.dict(sys.modules, modules), patch.object(flash_esp, "validate_firmware", return_value=b"APP"), \
+                        patch.object(flash_esp.time, "sleep"), self.assertRaisesRegex((OSError, ValueError), message):
+                    flash_esp.flash(args)
+                self.assertEqual(api.write_flash.call_count, int(reason == "write"))
+                self.assertEqual([c.args[-1] for c in bridge.bridge_control.call_args_list],
+                                 [3, 2] if reason in ("baud", "blank") else [3])
                 esp._port.close.assert_called_once()
 
     def test_image_roles_before_download(self):

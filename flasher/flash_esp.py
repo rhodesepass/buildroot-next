@@ -208,6 +208,18 @@ def factory_layout(bootloader, *, check_logo):
     return table, slots, ota, metadata_path, metadata
 
 
+def startup_layout(bootloader, *, check_logo, required=False):
+    """An existing device can supply its own layout, a blank one cannot."""
+    if not bootloader:
+        return None
+    for name in ("partition-table.bin", "ota_data_initial.bin"):
+        if not Path(bootloader).with_name(name).is_file():
+            if required:
+                raise FileNotFoundError(f"ESP 首刷缺少 {name}")
+            return None
+    return factory_layout(bootloader, check_logo=check_logo)
+
+
 def logo_for_app(app, logo):
     firmware, base = active_boot_info(lambda pos, n: app[pos:pos + n], len(app))
     logo_record(0, logo, firmware, base)
@@ -462,13 +474,14 @@ def flash(args):
                  validate_firmware(args.bootloader, role="bootloader") if args.bootloader is not None else None)
     if validated[1] is not None and len(validated[1]) > TABLE_ADDRESS:
         raise ValueError("ESP bootloader would overwrite the partition table")
+    startup = startup_layout(args.bootloader, check_logo=logo is not None,
+                             required=bool(factory_port or model is not None))
     if factory_port:
         if not (args.app and args.bootloader and logo_path):
             raise ValueError("ESP 全片擦写需要应用、bootloader 和发布 Logo")
         if args.connect_mode != "no-reset" or args.after != "no-reset":
             raise ValueError("ESP 全片擦写须使用 USB 桥控制复位")
-        table, slots, (ota_address, _), metadata_path, metadata = factory_layout(
-            args.bootloader, check_logo=True)
+        table, slots, (ota_address, _), metadata_path, metadata = startup
         images = prepare_images(slots, 0, args.app, args.bootloader, validated)
         firmware, base = logo_for_app(validated[0], logo)
         if model is not None:
@@ -477,6 +490,9 @@ def flash(args):
     from esptool.targets.esp32c3 import ESP32C3ROM
 
     esp = ESP32C3ROM(args.port, 115200)
+    entered = False
+    write_stage = None
+    generation = None
     try:
         if factory_port or usb_bridge:
             from flash import bridge_control, bridge_device, bridge_serial_device
@@ -485,7 +501,10 @@ def flash(args):
             if (port is None or (factory_port and port.name != factory_port)
                     or (location and port.name != location) or bridge_serial_device(args.port) != port.resolve()):
                 raise ValueError("ESP 烧录串口与选定的 USB 桥不匹配")
+            if usb_bridge:
+                generation = (port / "devnum").read_text().strip()
             bridge_control(port, 0x53, 0x4550, 3)
+            entered = True
             time.sleep(0.2)
         esp.connect(mode=args.connect_mode)
         esp = esp.run_stub()
@@ -503,6 +522,7 @@ def flash(args):
                 raise ValueError("ESP NOR 容量不足或 ROM 下载模式受限")
             _, (_, ota_size) = parse_layout(table, check_logo=True, capacity=capacity)
             print("ESP NOR 全片擦除", flush=True)
+            write_stage = "NOR 擦除"
             erase_flash(esp)
             slot, app_addr = 0, slots[0][0]
             initialize = True
@@ -512,7 +532,9 @@ def flash(args):
             if initialize:
                 if not args.app or not args.bootloader:
                     raise ValueError("空白 ESP 需要 --bmc 和 bootloader 才能首刷")
-                table, metadata_path, metadata = initial_layout(args.bootloader)
+                if startup is None:
+                    raise ValueError("空白 ESP 需要已校验的 partition-table.bin 和 ota_data_initial.bin")
+                table, _, _, metadata_path, metadata = startup
                 print("ESP 分区表为空，按工厂布局初始化", flush=True)
             slots, (ota_address, ota_size) = parse_layout(table, check_logo=logo is not None)
             if not initialize:
@@ -543,28 +565,39 @@ def flash(args):
         print(f"ESP active ota_{slot} @ {app_addr:#x}", flush=True)
         # Pass the captured bytes so verification cannot race a rebuilt image file.
         if images:
+            write_stage = "固件写入"
             write_flash(esp, [(address, data) for address, _, data in images],
                         flash_mode="keep", flash_freq="keep", flash_size="keep", compress=True)
         for address, path, expected in images:
+            write_stage = f"{path.name} 回读"
             verify_image(esp, read_flash, address, expected)
             print(f"READBACK_OK {address:#x} {path.name} {len(expected)} SHA256={hashlib.sha256(expected).hexdigest()}", flush=True)
         if initialize:
             # An interrupted first install can retry while the table is still erased.
+            write_stage = "首刷分区表写入"
             write_flash(esp, [(TABLE_ADDRESS, table)], flash_mode="keep", flash_freq="keep",
                         flash_size="keep", compress=True)
+            write_stage = "首刷分区表回读"
             verify_image(esp, read_flash, TABLE_ADDRESS, table)
         if logo is not None:
+            write_stage = "开机图写入或回读"
             result = write_logo(esp, read_flash, write_flash, logo, firmware, base)
+        if write_stage:
+            write_stage = "OTA 数据和分区表回读"
         if read_flash(esp, ota_address, ota_size, no_progress=True) != metadata:
             raise ValueError("ESP OTA metadata changed during flashing")
         if read_flash(esp, TABLE_ADDRESS, SECTOR_SIZE, no_progress=True) != table:
             raise ValueError("ESP partition table changed during flashing")
         if usb_bridge:
-            if bridge_device() != port or bridge_serial_device(args.port) != port.resolve():
+            if (bridge_device() != port or bridge_serial_device(args.port) != port.resolve() or
+                    (port / "devnum").read_text().strip() != generation):
                 raise ValueError("USB 桥设备位置已变化，停止 ESP 复位")
             if clear_pending and not initialize:
+                write_stage = "升级保护检查或回读"
                 clear_ota_pending(esp, read_flash, table)
+            write_stage = "复位请求"
             bridge_control(port, 0x53, 0x4550, 2)
+            entered = False
         elif args.after == "hard-reset":
             esp.hard_reset()
         if getattr(args, "logo_result", None):
@@ -574,6 +607,24 @@ def flash(args):
             if getattr(args, "model_result", None):
                 args.model_result.write_text(model, encoding="ascii")
         print(f"ESP VERIFIED; after={args.after}", flush=True)
+    except BaseException:
+        if usb_bridge and entered:
+            if write_stage is None:
+                # A failed connect or baud change still leaves the C3 in ROM.
+                # Only the original, continuously present bridge may reset it.
+                try:
+                    if (bridge_device() != port or bridge_serial_device(args.port) != port.resolve() or
+                            (port / "devnum").read_text().strip() != generation):
+                        raise ValueError("原 USB 桥已变化")
+                    bridge_control(port, 0x53, 0x4550, 2)
+                    print("ESP 尚未写入，已请求原桥恢复正常启动，待确认重新枚举", file=sys.stderr)
+                except Exception as error:
+                    print(f"ESP 尚未写入，无法确认恢复启动（{error}），请检查原 USB 桥", file=sys.stderr)
+            elif write_stage == "复位请求":
+                print("ESP 已回读，复位未确认，请检查原端口和运行版本", file=sys.stderr)
+            else:
+                print(f"ESP 在{write_stage}阶段失败，内容未确认，保留维护状态，请通过原桥修复", file=sys.stderr)
+        raise
     finally:
         esp._port.close()
 
