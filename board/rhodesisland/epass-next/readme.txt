@@ -53,7 +53,10 @@ BMC 在松键消抖完成时仍未收到通知就取消本次开机。srgnboot �
 epass-remote-disp 安装 /usr/bin/epass-remote-disp 和
 /usr/share/epass-remote-disp/drivers.iso。插入 USB 后由主程序的
 USB 模式选单启动 --usb。应用列表的「无线副屏」启动 --wifi。
-手机管理器通过 BLE 请求启动 --wifi-managed，管理热点关闭后自动退出。
+手机管理器通过 BLE 请求启动 --wifi-managed。请一起升级 BMC、epnfiles
+和副屏接收器。文件服务先让接收器预留当前管理热点，成功后才退出主界面。
+交接只在 6 秒内有效且只能使用一次。热点切换、关闭或等待超时时，
+返回主界面重新发起。USB 副屏和独立 --wifi 入口不需要这个交接。
 Windows EXE 由 host-upx 压缩，原厂驱动作为独立 RCDATA 资源内置。
 设备端直接向 CD-ROM LUN 提供 ISO，无需在 D1s 上展开到 tmpfs 或数据卷。
 ISO 根目录包含 epass-cast.exe、epass-cast 和 README.md。

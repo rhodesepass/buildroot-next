@@ -543,10 +543,23 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         break;
 #endif
     case FS_WIFI_DISPLAY: {
-        if (strcmp(path, "/") || offset || stdio_mode) { error = EINVAL; break; }
-        if (access("/usr/bin/epass-remote-disp", X_OK)) { error = errno; break; }
-        char *const argv[] = {"epassctl", "app", "exit", "6", NULL};
-        error = fixed_command(EPASSCTL_PATH, argv, NULL, 0);
+        /* Older receivers must refuse the handoff before the menu exits. */
+        char *epoch = path + sizeof("/managed/") - 1;
+        if (stdio_mode || offset || path_length != 17 || strncmp(path, "/managed/", 9) ||
+            strspn(epoch, "0123456789abcdef") != 8 || !strcmp(epoch, "00000000")) {
+            error = EINVAL;
+            break;
+        }
+        char *prepare[] = {"epass-remote-disp", "--prepare-wifi", epoch, NULL};
+        error = fixed_command("/usr/bin/epass-remote-disp", prepare, NULL, 0);
+        if (!error) {
+            char *const argv[] = {"epassctl", "app", "exit", "6", NULL};
+            error = fixed_command(EPASSCTL_PATH, argv, NULL, 0);
+            if (error) {
+                prepare[1] = "--cancel-wifi";
+                fixed_command("/usr/bin/epass-remote-disp", prepare, NULL, 0);
+            }
+        }
         break;
     }
     case FS_POWER:
