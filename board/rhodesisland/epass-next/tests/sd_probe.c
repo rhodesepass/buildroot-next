@@ -38,13 +38,22 @@ int __wrap_stat(const char *path,struct stat *st)
     return 0;
 }
 
-int __wrap_ioctl(int fd,unsigned long op,...)
+/* musl uses int, glibc uses unsigned long. RISC-V sign-extends int
+ * requests with bit 31 set, including BLKGETDISKSEQ and BLKGETSIZE64. */
+#ifdef __GLIBC__
+typedef unsigned long request_t;
+#else
+typedef int request_t;
+#endif
+__typeof__(ioctl) __wrap_ioctl;
+int __wrap_ioctl(int fd,request_t request,...)
 {
+    uint32_t op=(uint32_t)request;
     struct stat st;
     assert(!fstat(fd,&st) && S_ISREG(st.st_mode));
     if (op==BLKRRPART) { assert(slot==101); return 0; }
     va_list ap;
-    va_start(ap,op);
+    va_start(ap,request);
     if (op==BLKGETDISKSEQ) *va_arg(ap,uint64_t *)=slot;
     else if (op==BLKGETSIZE64) *va_arg(ap,uint64_t *)=test("small") ? 1048576 : 134217728;
     else { assert(op==BLKSSZGET); *va_arg(ap,int *)=512; }
