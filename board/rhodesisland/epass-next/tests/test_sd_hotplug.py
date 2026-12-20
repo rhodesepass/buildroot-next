@@ -46,6 +46,7 @@ echo "delay $1" >> "$BASE/events"
 while [ -e "$BASE/hold" ]; do /bin/sleep .01; done
 /bin/sleep .015''')
         src = HOOK.read_text().replace('> /dev/kmsg', '>> /dev/kmsg')
+        src = src.replace('. /usr/sbin/sd-root || exit 1', HOOK.with_name('sd-root').read_text())
         for old, new in (('/proc/cmdline', 'cmdline'), ('/proc/self/mountinfo', 'mountinfo'),
                          ('/sys/block/mmcblk0/diskseq', 'diskseq'), ('/proc/mounts', 'mounts'),
                          ('/var/run/', 'run/'), ('/usr/sbin/', 'bin/'),

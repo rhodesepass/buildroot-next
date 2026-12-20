@@ -13,14 +13,26 @@ case "$1" in
         ;;
 esac
 
-[ -e /sys/block/zram0/disksize ] || exit 0
+[ -e /sys/block/zram0/disksize ] || exit 1
 
 size=24M
 mem_limit=8M
 
-echo lzo-rle > /sys/block/zram0/comp_algorithm
-echo $size > /sys/block/zram0/disksize || exit 0
-echo $mem_limit > /sys/block/zram0/mem_limit
-mkswap /dev/zram0 > /dev/null 2>&1 && swapon /dev/zram0
+grep -q '^/dev/zram0[[:space:]]' /proc/swaps
+status=$?
+if [ "$status" -ne 0 ]; then
+    # A read error must never reset a possibly active swap device.
+    [ "$status" -eq 1 ] || exit 1
+    # The previous attempt may have set disksize before mkswap/swapon failed.
+    read -r current < /sys/block/zram0/disksize || exit 1
+    if [ "$current" != 0 ]; then
+        echo 1 > /sys/block/zram0/reset || exit 1
+    fi
+    echo lzo-rle > /sys/block/zram0/comp_algorithm &&
+        echo "$size" > /sys/block/zram0/disksize &&
+        echo "$mem_limit" > /sys/block/zram0/mem_limit &&
+        mkswap /dev/zram0 >/dev/null &&
+        swapon /dev/zram0 || exit 1
+fi
 
 echo 100 > /proc/sys/vm/swappiness

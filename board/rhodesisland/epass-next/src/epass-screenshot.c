@@ -260,9 +260,7 @@ static void save_jpeg(const char *output, unsigned width, unsigned height,
     free(row);
     jpeg_finish_compress(&jpeg);
     jpeg_destroy_compress(&jpeg);
-    if (fclose(f) || rename(temporary, output)) err(1, "%s", output);
-    free(temporary);
-    temporary = NULL;
+    if (fclose(f)) err(1, "%s", output);
 }
 
 int main(int argc, char **argv)
@@ -301,5 +299,9 @@ int main(int argc, char **argv)
     drmModeFreePlaneResources(planes);
     drmModeFreeCrtc(crtc);
     close(fd);
+    /* Only publish after every DMA read has completed successfully. */
+    if (rename(temporary, argv[1])) err(1, "%s", argv[1]);
+    free(temporary);
+    temporary = NULL;
     return 0;
 }
