@@ -343,7 +343,7 @@ epntool package pack output/target/app/video_player --revision 3 --feed "$FEED"
 epntool package plan video_player --feed "$FEED"
 epntool package upgrade video_player --feed "$FEED"
 epntool package remove video_player
-epntool package poll "$JOB"
+epntool package poll "$JOB" --serial "$APP_SERIAL"
 epntool package retired
 ```
 
@@ -415,6 +415,8 @@ epntool sync-apps --only epass_applications
 epntool sync-apps --only quick_start
 epntool sync-apps --skip-rebuild --only epass_drm_app
 ```
+
+未指定 `--serial` 时，`sync-apps` 在首个操作前要求唯一且带有序列号的 APP 设备，建目录、上传和刷新均沿用此序列号。多台设备请显式指定 `--serial`。`--dry-run` 不接触 USB。软件包提交后的轮询也绑定提交设备，断线期间只等待原设备。独立执行 `package poll` 时，建议指定提交作业时的序列号。设备未提供序列号时不能安全重连，请检查 USB 固件及 SID。
 
 按当前 `local.mk` 里的用户态 OVERRIDE 包硬编码顺序重建并经 USB 上传：
 `srgnvdec`、`epass_drm_app`、`epass_applications`、`usb_aio_handler`。

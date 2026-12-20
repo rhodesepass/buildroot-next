@@ -1153,7 +1153,8 @@ def upload_sync_item(serial, action, local, remote):
                                  str(local), remote)
     else:
         command = usbaio_command(serial, "cp", "-r", str(local), remote)
-    print(" ".join(command))
+    # Keep an automatically discovered SID out of the progress log.
+    print(action, local, "->", remote)
     subprocess.run(command, check=True)
 
 
@@ -1172,7 +1173,11 @@ def sync_apps(args):
             for action, local, remote in uploads:
                 print(f"{action} {local} -> {remote}")
         return 0
+    # Every usbaiohost command enumerates USB again, including the
+    # final reload. Resolve the target once before rebuilding or writing.
+    from epntool_device import reconnect_serial, select_usb_device, usb_client_module
     need_tools("usbaiohost")
+    serial = args.serial or reconnect_serial(select_usb_device(usb_client_module(), args))
     for package, uploads in plan:
         if not args.skip_rebuild:
             rebuild_sync_package(root, package)
@@ -1180,9 +1185,9 @@ def sync_apps(args):
         for action, local, remote in uploads:
             if remote.startswith("/usr/local/epass-debug/"):
                 parent = remote if action == "cp" else str(Path(remote).parent)
-                subprocess.run(usbaio_command(args.serial, "exec", "mkdir -p " + parent), check=True)
-            upload_sync_item(args.serial, action, local, remote)
-    subprocess.run(usbaio_command(args.serial, "exec", "/rom/usr/bin/epass-packages refresh && epassctl app reload_list"), check=True)
+                subprocess.run(usbaio_command(serial, "exec", "mkdir -p " + parent), check=True)
+            upload_sync_item(serial, action, local, remote)
+    subprocess.run(usbaio_command(serial, "exec", "/rom/usr/bin/epass-packages refresh && epassctl app reload_list"), check=True)
     print("本版调试覆盖已启用，重启对应进程后生效。epntool package clear-debug 可撤销。")
     return 0
 

@@ -1,4 +1,5 @@
 """USB client for the board's EPPK transaction API."""
+from copy import copy
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import tempfile
 import time
 import zipfile
 
-from epntool_device import UsbSession
+from epntool_device import UsbAbsent, UsbSession
 from epntool_compat import PLATFORM, SCHEMA, compatibility, matches
 
 
@@ -57,19 +58,26 @@ def catalog(session):
 
 
 def result(args, job):
+    args = copy(args)
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         try:
             with UsbSession(args) as session:
+                # Bind before the first query: a lost response must not allow
+                # the next attempt to pick a different board.
+                if not args.serial:
+                    args.serial = session.reconnect_serial()
                 status = request(session, action="poll", job=job)
-        except (OSError, RuntimeError) as exc:
-            if "未找到" not in str(exc) and "无法唯一确定" not in str(exc) and not isinstance(exc, OSError):
-                raise
+        except UsbAbsent:
+            pass
+        except OSError:
+            if not args.serial:
+                raise  # No known identity. Do not switch boards after a failed open.
         else:
             if not status["pending"]:
                 return status
         time.sleep(0.5)
-    raise TimeoutError(f"设备未确认，重连后运行 epntool package poll {job}")
+    raise TimeoutError(f"设备未确认，请重连原设备后运行 epntool package poll {job} --serial <原设备序列号>")
 
 
 def verify_release(images, selected, *, contents=None):
@@ -316,6 +324,11 @@ def use_feed(args, images, feed, versions=None):
                     raise ValueError("包摘要不匹配")
             if local.suffix.lower() != ".eppk":
                 raise ValueError("请选择 .eppk 软件包")
+        # Poll only the USB device which accepted this job. Refuse to
+        # prepare anything if a reconnect cannot be tied to this session.
+        target = copy(args)
+        if not target.serial:
+            target.serial = session.reconnect_serial()
         job = secrets.token_hex(16)
         opts = dict(job=job, storage=args.storage)
         if args.scope:
@@ -352,4 +365,4 @@ def use_feed(args, images, feed, versions=None):
             opts["id"] = item
         print(f"job={job}",file=sys.stderr,flush=True)
         request(session,action="install" if op=="upgrade" else op,**opts)
-    print(json.dumps(result(args,job),ensure_ascii=False))
+    print(json.dumps(result(target,job),ensure_ascii=False))

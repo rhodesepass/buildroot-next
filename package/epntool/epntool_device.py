@@ -60,27 +60,48 @@ def usb_client_module():
         sys.path.remove(str(directory))
 
 
+class UsbAbsent(RuntimeError):
+    pass
+
+
+def select_usb_device(module, args):
+    devices = list(module.usb.core.find(find_all=True, idVendor=0x1d6b, idProduct=0x0203))
+    serial = getattr(args, "serial", None)
+    if serial:
+        devices = [device for device in devices if device.serial_number == serial]
+    port = getattr(args, "usb_port", None)
+    if port is not None:
+        try:
+            expected = tuple(int((port / name).read_text()) for name in ("busnum", "devnum"))
+        except FileNotFoundError:
+            raise RuntimeError(f"USB 端口 {port.name} 上未发现 APP 设备") from None
+        devices = [device for device in devices if (device.bus, device.address) == expected]
+        if not devices:
+            raise RuntimeError(f"USB APP 设备与指定端口 {port.name} 不一致")
+    if not devices:
+        raise UsbAbsent("未找到匹配的 USB APP 设备")
+    if len(devices) != 1:
+        raise RuntimeError("无法唯一确定 USB APP 设备；请仅连接一台设备或指定目标")
+    return devices[0]
+
+
+def reconnect_serial(device):
+    serial = device.serial_number
+    if not serial or not serial.strip():
+        raise RuntimeError("USB APP 未提供序列号，无法在多步操作中确认原设备，请检查固件和 SID")
+    return serial
+
+
 class UsbSession:
     def __init__(self, args):
         module = usb_client_module()
-        devices = list(module.usb.core.find(find_all=True, idVendor=0x1d6b, idProduct=0x0203))
-        serial = getattr(args, "serial", None)
-        if serial:
-            devices = [device for device in devices if device.serial_number == serial]
-        port = getattr(args, "usb_port", None)
-        if port is not None:
-            try:
-                expected = tuple(int((port / name).read_text()) for name in ("busnum", "devnum"))
-            except FileNotFoundError:
-                raise RuntimeError(f"USB 端口 {port.name} 上未发现 APP 设备") from None
-            devices = [device for device in devices if (device.bus, device.address) == expected]
-            if not devices:
-                raise RuntimeError(f"USB APP 设备与指定端口 {port.name} 不一致")
-        if len(devices) != 1:
-            raise RuntimeError("无法唯一确定 USB APP 设备；请仅连接一台设备或指定目标")
-        self.client = module.UsbResponderClient(0x1d6b, 0x0203, device=devices[0],
+        self.device = select_usb_device(module, args)
+        self.client = module.UsbResponderClient(0x1d6b, 0x0203, device=self.device,
                                                timeout_ms=int(args.timeout * 1000))
         self.timeout_ms = int(args.timeout * 1000)
+
+    def reconnect_serial(self):
+        return reconnect_serial(self.device)
 
     def __enter__(self):
         return self
