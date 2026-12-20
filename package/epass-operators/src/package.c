@@ -18,6 +18,10 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef STATX_MNT_ID_UNIQUE
+#define STATX_MNT_ID_UNIQUE 0x4000U
+#endif
+
 #define ACTIVE ".batch.json"
 #define PREFIX ".epass-operators-"
 #define MAX_FILES 8192
@@ -158,6 +162,44 @@ static void stage_name(json_t *batch, char name[64])
     snprintf(name, 64, PREFIX "%.32s", field(batch, "batch"));
 }
 
+/* A single batch may include several prepare/commit pairs. Neither st_dev
+ * nor the mountinfo number is a lifetime identity when a card is reinserted. */
+static json_int_t mount_identity(int fd)
+{
+    struct statx sx;
+    if (statx(fd, "", AT_EMPTY_PATH, STATX_MNT_ID_UNIQUE, &sx) ||
+        !(sx.stx_mask & STATX_MNT_ID_UNIQUE)) return 0;
+    return (json_int_t)sx.stx_mnt_id;
+}
+
+static int bind_sd(json_t *batch)
+{
+    /* begin has no storage parameter. An absent or unidentified SD must not
+     * block NAND operations, but cannot become a target later in this batch. */
+    if (!sd_mounted()) return 0;
+    int fd = open(asset_root(true), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return 0;
+    struct stat st;
+    json_int_t mount = mount_identity(fd);
+    int err = 0;
+    if (mount && !fstat(fd, &st) && sd_mounted()) {
+        json_t *pin = json_pack("{s:I,s:I,s:I}", "mount", mount, "device", (json_int_t)st.st_dev,
+                                "inode", (json_int_t)st.st_ino);
+        if (!pin || json_object_set_new(batch, "sdRoot", pin)) err = ENOMEM;
+    }
+    close(fd);
+    return err;
+}
+
+static bool same_sd(json_t *batch, int root, const struct stat *st)
+{
+    json_t *pin = json_object_get(batch, "sdRoot");
+    json_int_t mount = json_integer_value(json_object_get(pin, "mount"));
+    return mount > 0 && mount == mount_identity(root) &&
+           (json_int_t)st->st_dev == json_integer_value(json_object_get(pin, "device")) &&
+           (json_int_t)st->st_ino == json_integer_value(json_object_get(pin, "inode"));
+}
+
 static int current_root(json_t *batch, json_t **item, int *root, bool *sd)
 {
     *item = json_object_get(batch, "current");
@@ -168,7 +210,8 @@ static int current_root(json_t *batch, json_t **item, int *root, bool *sd)
     if (*root < 0) return errno;
     struct stat st;
     if (fstat(*root, &st)) err = errno;
-    else if ((json_int_t)st.st_dev != json_integer_value(json_object_get(*item, "device")) ||
+    else if ((*sd && !same_sd(batch, *root, &st)) ||
+             (json_int_t)st.st_dev != json_integer_value(json_object_get(*item, "device")) ||
              (json_int_t)st.st_ino != json_integer_value(json_object_get(*item, "inode"))) err = ESTALE;
     if (err) close(*root);
     return err;
@@ -286,11 +329,12 @@ static int prepare(json_t *batch, json_t *req, json_t **reply)
     int err = storage(store, &sd);
     if (err) return err;
     char target[NAME_MAX+1], stage[64], path[PATH_MAX], manifest[PATH_MAX];
-    if ((err = find_target(batch, sd, uuid, target, &exists)) || (err = drop_current(batch))) return err;
     int root = open(asset_root(sd), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
     if (root < 0) return errno;
     struct stat st, dest;
     if (fstat(root,&st)) { err=errno; goto done; }
+    if (sd && !same_sd(batch, root, &st)) { err=ESTALE; goto done; }
+    if ((err = find_target(batch, sd, uuid, target, &exists)) || (err = drop_current(batch))) goto done;
     if (!fstatat(root,target,&dest,AT_SYMLINK_NOFOLLOW)) {
         if (!exists || !S_ISDIR(dest.st_mode)) { err=EEXIST; goto done; }
     } else if (errno != ENOENT || exists) { err=errno; goto done; }
@@ -416,7 +460,8 @@ static int commit(json_t *batch)
     int data=openat(dir,"data",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     err=data<0 ? errno : validate_payload(dir,data,uuid);
     if (!err) {
-        snprintf(target_file,sizeof(target_file),"%s/%s/.target",asset_root(sd),stage);
+        /* Keep the metadata on the pinned directory even across lazy unmount. */
+        snprintf(target_file,sizeof(target_file),"/proc/self/fd/%d/.target",dir);
         json_t *target=json_pack("{s:s,s:s}","name",name,"uuid",uuid);
         err=target ? write_json(target_file,target) : ENOMEM;
         json_decref(target);
@@ -576,6 +621,9 @@ int package_rescan(const char *scope, bool hotplug)
     int err=active_batch(&batch);
     if (!err && batch && hotplug) {
         json_t *current=json_object_get(batch,"current"), *changes=json_object_get(batch,"changes");
+        /* sdchange invalidates the original SD target even between items.
+         * A repeated begin for the same batch must not silently rebind it. */
+        json_object_del(batch, "sdRoot");
         if (!strcmp(field(current,"storage"),"sd")) json_object_del(batch,"current");
         for (size_t i=json_array_size(changes);i--;) {
             if (!strcmp(field(json_array_get(changes,i),"storage"),"sd")) json_array_remove(changes,i);
@@ -614,8 +662,11 @@ static int execute(json_t *req,json_t **reply)
     else if (!hexid(id,32)) err=EINVAL;
     else if (batch && strcmp(field(batch,"batch"),id)) err=EBUSY;
     else if (!strcmp(action,"begin")) {
-        if (!batch) batch=json_pack("{s:s,s:[]}","batch",id,"changes");
-        err=batch ? persist(batch) : ENOMEM;
+        if (!batch) {
+            batch=json_pack("{s:s,s:[]}","batch",id,"changes");
+            err=batch ? bind_sd(batch) : ENOMEM;
+        }
+        if (!err) err=persist(batch);
     } else if (!batch) err=!strcmp(action,"end") ? 0 : ESTALE;
     else if (!strcmp(action,"prepare")) err=prepare(batch,req,reply);
     else if (!strcmp(action,"end")) err=finish_batch(batch);

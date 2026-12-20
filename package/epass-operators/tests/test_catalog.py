@@ -48,9 +48,10 @@ class CatalogTest(unittest.TestCase):
                                 capture_output=True, text=True, check=True, timeout=10)
         return json.loads(result.stdout)
 
-    def staged(self, batch, uuid, payload=b"test video"):
-        paths = self.manage("prepare", batch=batch, uuid=uuid, storage="nand")
-        stage = self.nand / Path(paths["stage"]).relative_to("/assets")
+    def staged(self, batch, uuid, payload=b"test video", storage="nand"):
+        paths = self.manage("prepare", batch=batch, uuid=uuid, storage=storage)
+        root, prefix = (self.sd, "/sd/assets") if storage == "sd" else (self.nand, "/assets")
+        stage = root / Path(paths["stage"]).relative_to(prefix)
         (stage / "media").mkdir()
         contents = {"epconfig.json": json.dumps({"version": 3, "uuid": uuid, "name": uuid,
             "loop": {"file": "media/loop.mp4"}}).encode(), "media/loop.mp4": payload}
@@ -58,7 +59,7 @@ class CatalogTest(unittest.TestCase):
             (stage / path).write_bytes(data)
         manifest = {"files": [{"path": k, "size": len(v), "sha256": hashlib.sha256(v).hexdigest()}
                               for k, v in contents.items()]}
-        (self.nand / Path(paths["manifest"]).relative_to("/assets")).write_text(json.dumps(manifest))
+        (root / Path(paths["manifest"]).relative_to(prefix)).write_text(json.dumps(manifest))
         return stage
 
     def wait_job(self, action, job, **args):
@@ -163,6 +164,77 @@ class CatalogTest(unittest.TestCase):
         self.manage("commit", batch=batch)
         self.manage("end", batch=batch)
         self.assertEqual((self.nand / "folder/media/loop.mp4").read_bytes(), b"updated")
+
+    def mount_card(self):
+        self.mountinfo.write_text("20 1 179:1 / /sd rw - vfat /dev/mmcblk0p1 rw\n")
+        subprocess.run([self.exe, "init"], check=True)
+
+    def test_sd_batch_rejects_replacement_between_commits_and_preserves_both_cards(self):
+        self.mount_card()
+        first, second = str(uuid.uuid4()), str(uuid.uuid4())
+        batch = "ab" * 16
+        self.manage("begin", batch=batch)
+        self.staged(batch, first, storage="sd")
+        self.manage("commit", batch=batch)
+        saved = self.sd.with_name("previous")
+        self.sd.rename(saved)
+        self.sd.mkdir()
+        old = self.sd / second
+        old.mkdir()
+        (old / "epconfig.json").write_text(json.dumps(dict(uuid=second, version=3, loop=dict(file="clip"))))
+        (old / "clip").write_bytes(b"preserve")
+        subprocess.run([self.exe, "sdchange"], check=True)
+        self.manage("begin", batch=batch)
+        with self.assertRaises(subprocess.CalledProcessError) as stale:
+            self.staged(batch, second, storage="sd")
+        self.assertEqual(stale.exception.returncode, errno.ESTALE)
+        self.manage("end", batch=batch)
+        self.assertEqual((saved / first / "media/loop.mp4").read_bytes(), b"test video")
+        self.assertEqual((old / "clip").read_bytes(), b"preserve")
+        self.assertFalse(list(self.sd.glob(".epass-operators-*")))
+        # Explicitly selecting the new card in a new batch allows multiple commits.
+        batch = "cd" * 16
+        self.manage("begin", batch=batch)
+        for name in (first, second):
+            self.staged(batch, name, b"new", "sd")
+            self.manage("commit", batch=batch)
+        self.manage("end", batch=batch)
+        for name in (first, second):
+            self.assertEqual((self.sd / name / "media/loop.mp4").read_bytes(), b"new")
+
+    def test_sd_pin_survives_repeated_begin_and_is_checked_without_hotplug_callback(self):
+        self.mount_card()
+        batch = "11" * 16
+        self.manage("begin", batch=batch)
+        self.staged(batch, str(uuid.uuid4()), storage="sd")
+        active = self.cache / ".batch.json"
+        state = json.loads(active.read_text())
+        # Reused device/inode values must not override the mount lifetime ID.
+        state["sdRoot"]["mount"] += 1
+        active.write_text(json.dumps(state))
+        self.manage("begin", batch=batch)
+        for action, params in (("commit", {}), ("prepare", {"storage":"sd", "uuid":str(uuid.uuid4())})):
+            with self.assertRaises(subprocess.CalledProcessError) as stale:
+                self.manage(action, batch=batch, **params)
+            self.assertEqual(stale.exception.returncode, errno.ESTALE)
+        self.manage("end", batch=batch)
+        subprocess.run([self.exe, "sdchange"], check=True)
+        self.assertFalse(list(self.sd.iterdir()))
+
+    def test_sdchange_cannot_retarget_unmounted_start_or_interrupt_nand(self):
+        subprocess.run([self.exe, "init"], check=True)
+        batch, name = "ef" * 16, str(uuid.uuid4())
+        self.manage("begin", batch=batch)
+        self.staged(batch, name)
+        self.mount_card()
+        with self.assertRaises(subprocess.CalledProcessError) as stale:
+            self.staged(batch, str(uuid.uuid4()), storage="sd")
+        self.assertEqual(stale.exception.returncode, errno.ESTALE)
+        subprocess.run([self.exe, "sdchange"], check=True)
+        self.manage("commit", batch=batch)
+        self.manage("end", batch=batch)
+        self.assertTrue((self.nand / name / "media/loop.mp4").is_file())
+        self.assertFalse(list(self.sd.iterdir()))
 
     def test_disconnect_publishes_only_accepted_changes(self):
         self.material(self.nand, "old")
@@ -317,7 +389,8 @@ class CatalogTest(unittest.TestCase):
         self.assertNotEqual(request(16,b"/poweroff")[0],0)
 
     def test_usb_catalog_and_thumbnail_dispatch(self):
-        usb = PACKAGE.parents[2] / "usb_aio_handler/src/funcs/epass"
+        checkout = Path(os.environ.get("EPASS_TEST_USB_AIO_DIR", PACKAGE.parents[2] / "usb_aio_handler"))
+        usb = checkout / "src/funcs/epass"
         if not usb.is_dir():
             self.skipTest("requires the sibling usb_aio_handler checkout")
         folder = self.material(self.nand, "A")
