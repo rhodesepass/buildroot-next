@@ -14,6 +14,18 @@ from epntool_compat import ABI, ARCH, PLATFORM, SCHEMA
 from epntool_pack import COMPONENTS, PREINSTALLED, create_feed, digest, dump, package_record
 
 
+def prepare_mounts(root):
+    # Git does not preserve empty directories. PID 1 cannot create them on
+    # the read-only lower filesystem, even before the first overlay mount.
+    empty_mounts = ("overlay", "newroot", "rom", "assets", "dispimg")
+    for name in ("dev", "proc", "sys", "root", "app", *empty_mounts):
+        path = root / name
+        if name in empty_mounts and not path.is_symlink() and not path.exists():
+            path.mkdir(mode=0o755)
+        if path.is_symlink() or not path.is_dir():
+            raise ValueError(f"/preinit requires a real directory at /{name}")
+
+
 def image_id(root):
     h = hashlib.sha256()
     for f in sorted(root.rglob("*")):
@@ -40,6 +52,7 @@ def main():
         return
     if not (root / "usr/bin/apk").is_file() or not (root / "usr/bin/epass-packages").is_file():
         raise ValueError("enable BR2_PACKAGE_EPASS_PACKAGES")
+    prepare_mounts(root)
     version = (Path(__file__).resolve().parents[1] / "release-version").read_text().strip()
     if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)+", version):
         raise ValueError("invalid ePass release version")

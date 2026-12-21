@@ -217,6 +217,13 @@ the F1C board minus its SD path:
   upper    /overlay/system/current/upper on ubi1:rootfs_data
   work     /overlay/system/current/work
 
+The full image packager creates /overlay, /newroot, /rom, /assets and
+/dispimg in the private fakeroot tree before computing rootfs-id. A clean
+checkout needs no empty source directories. A file or symlink in place of
+a required mount point stops the build. If an old image lacks these
+directories, rebuild and update boot and rootfs together. Keep the data
+volume intact.
+
 On a change of rootfs-id, epass-layout retires the old writable layer.
 User data lives in /overlay/persist and installed software in /overlay/packages.
 An unavailable data volume stops boot without formatting the partition.
