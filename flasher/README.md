@@ -38,6 +38,16 @@ USB 由刷写脚本通过 FEL 信箱传入所选文件大小，OTA 从 BEGIN 帧
 进入下载模式前，应用必须包含 epass_bmc 项目描述，引导程序必须包含 ESP32-C3 引导描述。
 即使不更新 Logo，两种镜像也不能互换。
 
+仅更新 ESP 应用时，可指定 `--esp-baud 500000` 加快写入和完整回读校验。
+连接时仍使用 115200，加载 esptool stub 后再切换。通信不稳定时去掉该参数
+或显式指定 `--esp-baud 115200`。当前 uopbridge 的 UART 时钟无法准确分频到
+460800 或 921600。此选项不影响 NAND 的 DFU 速率。
+
+```sh
+./output/host/lib/epntool/venv/bin/python flasher/flash.py \
+  --no-system --esp --esp-port /dev/ttyACM0 --esp-baud 500000
+```
+
 ESP 已有分区表时，工具更新活动应用槽，保留分区表、OTA 选槽数据和 storage。
 完整刷写 opensbi、boot、rootfs 并同时更新 ESP 时，先核对镜像、分区表和 OTA 选槽数据，
 再清除上次 OTA 遗留的 `app_ota/pending`。该操作只把置位的 U8 键标为已删除，

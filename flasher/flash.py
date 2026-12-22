@@ -196,6 +196,8 @@ def parser():
     ap.add_argument("--boot-logo", type=Path, help="通过同一 USB 桥写入 ESP 的开机 Logo 资产")
     ap.add_argument("--esp-bootloader", type=Path, help="同时更新 ESP bootloader，默认保留")
     ap.add_argument("--esp-port", help="uopbridge CDC 串口，如 /dev/ttyACM0")
+    ap.add_argument("--esp-baud", type=int, choices=(115200, 250000, 500000, 750000, 1500000),
+                    help="ESP 握手后的写入和回读波特率，默认 115200，提速可选 500000")
     ap.add_argument("--factory", action="store_true", help="整片擦写 D1s NAND、ESP NOR 和 CH32")
     ap.add_argument("--bridge-bin", type=Path, help="默认 images/uopbridge/bridge-srgncity.bin")
     ap.add_argument("--initial-model", help="仅在初始化空片或出厂全擦时写入 BMC NVS 的型号")
@@ -226,6 +228,8 @@ def prepare(args):
         raise ValueError("--initial-model 需要 ESP bootloader 和初始分区表")
     if args.esp_port and not esp_access:
         raise ValueError("--esp-port 需要 --esp 或 --boot-logo")
+    if args.esp_baud is not None and not esp_access:
+        raise ValueError("--esp-baud 需要 --esp 或 --boot-logo")
     if esp_access and not args.esp_port:
         raise ValueError("访问 ESP 需要 --esp-port")
     if args.esp:

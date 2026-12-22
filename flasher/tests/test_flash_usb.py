@@ -343,21 +343,32 @@ class UsbTest(unittest.TestCase):
         (self.images / "esp").mkdir()
         firmware = self.images / "esp/epass_bmc.bin"
         firmware.write_bytes(b"fixture")
-        args = self.args("--no-system", "--esp", "--esp-port", "/dev/mock")
-        with patch.object(flash.importlib.util, "module_from_spec") as helper:
-            with patch.object(flash.importlib.util, "spec_from_file_location"):
-                self.assertEqual(flash.prepare(args), [])
-            helper.return_value.validate_firmware.assert_called_once_with(firmware, role="app")
-        self.assertEqual(args.esp_image, firmware)
-        self.assertNotIn("--clear-ota-pending", flash.esp_command(args))
+        for baud in (None, "115200", "500000"):
+            with self.subTest(baud=baud):
+                extra = ["--esp-baud", baud] if baud else []
+                args = self.args("--no-system", "--esp", "--esp-port", "/dev/mock", *extra)
+                with patch.object(flash.importlib.util, "module_from_spec") as helper, \
+                        patch.object(flash.importlib.util, "spec_from_file_location"):
+                    self.assertEqual(flash.prepare(args), [])
+                helper.return_value.validate_firmware.assert_called_once_with(firmware, role="app")
+                self.assertEqual(args.esp_image, firmware)
+                command = flash.esp_command(args)
+                self.assertNotIn("--clear-ota-pending", command)
+                if baud is None:
+                    self.assertNotIn("--baud", command)
+                else:
+                    self.assertEqual(command[command.index("--baud") + 1], baud)
         with self.assertRaisesRegex(ValueError, "esp-port"):
             flash.prepare(self.args("--no-system", "--esp"))
 
     def test_reject_invalid_combinations_before_io(self):
+        with self.assertRaises(SystemExit):
+            self.args("--esp-baud", "460800")
         cases = [
             ("--no-system",),
             ("--no-system", "--only", "boot"),
             ("--esp",),
+            ("--esp-baud", "500000"),
             ("--esp-image", "not-selected.bin"),
         ]
         for case in cases:
