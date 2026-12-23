@@ -160,6 +160,64 @@ static const char *supervisor(const char *id)
     return NULL;
 }
 
+static bool service_restored(const char *service, const char *id)
+{
+    if (!strcmp(id,"files")) return !run(NULL,service,"verify");
+
+    /* USB records its child PID. The main UI (also restarted for fonts)
+     * runs in the supervisor's process group. Both start asynchronously. */
+    bool usb=!strcmp(id,"usb");
+    const char *entry=usb ? LIVE "/usb/usb_aio_handler" : LIVE "/drm_app/app_720";
+    struct stat expected,actual;
+    if (stat(entry,&expected)) return false;
+    for (int i=0;i<60;i++) {
+        int owner=0, pid=0;
+        FILE *f=fopen(usb ? "/var/run/usb_aio.pid" : "/var/run/epass_app.pid","r");
+        if (f) {
+            if (fscanf(f,"%d",&owner)!=1) owner=0;
+            fclose(f);
+        }
+        if (usb) pid=owner;
+        else if (owner>1) {
+            char *out=NULL;
+            int app;
+            if (!run(&out,"/bin/pidof","app_720") && out && sscanf(out,"%d",&app)==1 &&
+                app>1 && getpgid(app)==owner) pid=app;
+            free(out);
+        }
+        char exe[64];
+        snprintf(exe,sizeof(exe),"/proc/%d/exe",pid);
+        if (pid>1 && !stat(exe,&actual) && actual.st_dev==expected.st_dev &&
+            actual.st_ino==expected.st_ino) return true;
+        usleep(100000);
+    }
+    return false;
+}
+
+static void service_recovery_status(json_t *result, bool remove)
+{
+    const char *service=str(result,"restart");
+    if (!*service || !yes(result,"recoveryRequired")) return;
+    bool attempted=json_is_false(json_object_get(result,"activated"));
+    if (attempted && !json_object_get(result,"rollbackStage") &&
+        !service_restored(service,str(result,"id"))) put(result,"rollbackStage","verify");
+    if (json_object_get(result,"rollbackStage")) {
+        json_object_set_new(result,"rollbackFailed",json_true());
+        if (yes(result,"markerFailed"))
+            put(result,"message",remove ?
+                "包已移除，回退失败，待处理标记未能保留。请人工检查目录和服务，勿重复移除" :
+                "包已写入但启用未完成，回退失败，待处理标记未能保留。候选版本可能仍在运行，请人工检查目录和服务后使用修复");
+        else if (!yes(result,"applied"))
+            put(result,"message","包变更未完成，服务回退失败，已保留待处理标记。请人工检查目录和服务");
+        else if (remove)
+            put(result,"message","包已移除，服务回退失败，已保留待处理标记。请人工检查目录和服务，勿重复移除");
+        else
+            put(result,"message","包已写入但启用未完成，回退失败，候选版本可能仍在运行。已保留待处理标记，请人工检查目录和服务后使用修复");
+    } else if (attempted && !remove) {
+        put(result,"message","包已写入但启用未完成，已回退并核验运行中的服务。已保留待处理标记，请检查目录和服务，必要时使用修复");
+    }
+}
+
 static int change(json_t *req, json_t *result)
 {
     const char *storage=str(req,"storage"), *action=str(req,"action");
@@ -298,6 +356,7 @@ static int change(json_t *req, json_t *result)
     if (!rc && sd && mount_id()!=mount) rc=ESTALE;
     if (!rc && builtin) rc=set_override(record,builtin,below_rom);
     if (!rc) rc=refresh_candidate(marker);
+    bool published=!rc;
     if (!rc) {
         json_auto_t *cat=read_json(SNAPSHOT);
         json_t *items=json_object_get(cat,"items");
@@ -313,19 +372,37 @@ static int change(json_t *req, json_t *result)
         /* A missing key means activation was never reached. */
         json_object_set_new(result,"activated",json_false());
     }
-    if (!rc && service && run(NULL,service,"start")) rc=EIO;
+    bool starting=!rc && service;
+    if (starting && run(NULL,service,"start")) rc=EIO;
     if (!rc && unlink(marker)) rc=errno;
     if (!rc) {
         sync();
         json_object_set_new(result,"activated",json_true());
     } else {
+        /* Even a failed start may have spawned a child. Stop it while live
+         * still names the candidate, and preserve the original error. */
+        const char *failed=NULL;
+        if (starting && (run(NULL,service,"stop") || in_use(dir))) failed="stop";
         if (marked) {
             /* Revert live selection to the safe copy. Keep the journal
              * until the user has a verified replacement or removal. */
             json_object_set_new(result,"recoveryRequired",json_true());
-            if (refresh()) json_object_set_new(result,"refreshFailed",json_true());
+            if (starting && access(marker,F_OK) && atomic_json(marker,req,true)) {
+                json_object_set_new(result,"markerFailed",json_true());
+                if (!failed) failed="marker";
+            } else if (refresh()) {
+                json_object_set_new(result,"refreshFailed",json_true());
+                /* Before publication the previous live generation is safe. */
+                if (published && !failed) failed="refresh";
+            } else if (starting && !failed) {
+                json_auto_t *cat=read_json(SNAPSHOT);
+                json_t *items=json_object_get(cat,"items");
+                if (!yes(lookup(items,id,"rom"),"selected") &&
+                    !yes(lookup(items,id,"debug"),"selected")) failed="verify";
+            }
         }
-        if (service) run(NULL,service,"start");
+        if (service && !failed && run(NULL,service,"start")) failed="start";
+        if (service && marked && failed) put(result,"rollbackStage",failed);
         if (applied) {
             put(result,"message",remove ? "包已移除，收尾未完成。请检查目录和服务，勿重复移除" :
                 "包已写入，校验或启用未完成。请检查目录和服务，必要时使用修复");
@@ -353,6 +430,9 @@ static int worker(json_t *req, const char *status)
         if (clean_stage(req) && err!=ESTALE) json_object_set_new(result,"cleanupPending",json_true());
     }
     if (sdlock>=0) close(sdlock);
+    /* S01app waits for sdmount. Release its lock before checking the child,
+     * but keep the package lock until the receipt is durable. */
+    if (err) service_recovery_status(result,!strcmp(str(req,"action"),"remove"));
     json_object_set(result,"request",req);
     put(result,"job",str(req,"job"));
     json_object_set_new(result,"pending",json_false());

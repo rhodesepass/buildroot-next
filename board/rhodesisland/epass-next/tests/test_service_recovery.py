@@ -1,4 +1,4 @@
-"""Run in a disposable tree with BusyBox."""
+"""Run in a disposable tree with BusyBox and cc."""
 import fcntl
 import os
 from pathlib import Path
@@ -107,16 +107,126 @@ touch "$BASE/once"; exit 1''')
         self.assertEqual(os.readlink(link), 'published')
         self.assertFalse((self.base / 'initialized').exists())
 
-    def test_file_service_control_while_singleton_is_held(self):
-        # Model the lock held by the live epnfiles process. The init script
-        # must still be able to check a running instance and request a stop.
+    def file_service(self):
+        self.command('bin/start-stop-daemon', 'exec busybox start-stop-daemon "$@"')
+        self.pidfile = self.base / 'run/epnfiles.pid'
+        self.singleton = self.base / 'run/epnfiles.lock'
         svc = self.script('S98epnfiles')
-        with (self.base / 'run/epnfiles.lock').open('w') as singleton:
-            fcntl.flock(singleton, fcntl.LOCK_EX)
+        self.addCleanup(self.call, svc, 'stop')
+        return svc
+
+    def test_file_service_rollback(self):
+        svc = self.file_service()
+        # Use different inodes with the same argv[0] and a real process-owned
+        # flock. A shell script's /proc/PID/exe would point to the interpreter.
+        nand = self.base / 'nand/epnfiles'
+        rom = self.base / 'rom/epnfiles'
+        nand.parent.mkdir()
+        rom.parent.mkdir()
+        self.env['SINGLETON'] = str(self.singleton)
+        subprocess.run(['cc', '-Wall', '-Werror', '-x', 'c', '-', '-o', nand], check=True,
+                       input=b'''
+#include <fcntl.h>
+#include <stdlib.h>
+#include <signal.h>
+#include <sys/file.h>
+#include <unistd.h>
+int main(void) {
+    if (getenv("IGNORE_TERM")) signal(SIGTERM, SIG_IGN);
+    int fd = open(getenv("SINGLETON"), O_CREAT | O_RDWR, 0600);
+    if (fd < 0 || flock(fd, LOCK_EX | LOCK_NB)) return 1;
+    for (;;) pause();
+}
+''')
+        shutil.copy(nand, rom)
+        link = self.base / 'live/files'
+        (self.base / 'bin/epnfiles').symlink_to(link / 'epnfiles')
+        link.symlink_to(nand.parent)
+
+        def check_running(expected):
+            self.assertEqual(self.call(svc, 'verify'), 0)
+            pid = int(self.pidfile.read_text())
+            exe = Path(f'/proc/{pid}/exe')
+            self.assertTrue(exe.samefile(expected))
+            with self.singleton.open('r') as lock:
+                with self.assertRaises(BlockingIOError):
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             self.assertEqual(self.call(svc, 'start'), 0)
-            self.assertIn('S98epnfiles', (self.base / 'ssd').read_text())
-            self.command('bin/start-stop-daemon', 'exit 1')
-            self.assertEqual(self.call(svc, 'stop'), 0)
+            self.assertEqual(int(self.pidfile.read_text()), pid)
+            return exe
+
+        self.assertEqual(self.call(svc, 'start'), 0)
+        candidate = check_running(nand)
+        lock_inode = self.singleton.stat().st_ino
+        self.assertEqual(self.call(svc, 'stop'), 0)
+        self.assertFalse(candidate.exists())
+        link.unlink()
+        link.symlink_to(rom.parent)
+        self.assertEqual(self.call(svc, 'start'), 0)
+        restored = check_running(rom)
+        # A link swap alone must fail verification. Restart must still stop
+        # the pidfile owner, even though its executable is no longer selected.
+        link.unlink()
+        link.symlink_to(nand.parent)
+        self.assertNotEqual(self.call(svc, 'verify'), 0)
+        self.assertEqual(self.call(svc, 'restart'), 0)
+        self.assertFalse(restored.exists())
+        check_running(nand)
+        self.assertEqual(self.call(svc, 'stop'), 0)
+        self.assertFalse(self.pidfile.exists())
+        self.assertEqual(self.singleton.stat().st_ino, lock_inode)
+
+        self.env['IGNORE_TERM'] = '1'
+        self.assertEqual(self.call(svc, 'start'), 0)
+        stuck = int(self.pidfile.read_text())
+        try:
+            check_running(nand)
+            self.assertNotEqual(self.call(svc, 'restart'), 0)
+            self.assertEqual(int(self.pidfile.read_text()), stuck)
+            self.assertTrue(Path(f'/proc/{stuck}/exe').samefile(nand))
+        finally:
+            if Path(f'/proc/{stuck}/exe').exists():
+                os.kill(stuck, signal.SIGKILL)
+                eventually(lambda: not Path(f'/proc/{stuck}/exe').exists())
+
+    def test_file_service_untracked_lock_and_foreign_pid(self):
+        svc = self.file_service()
+        with self.singleton.open('w') as singleton:
+            fcntl.flock(singleton, fcntl.LOCK_EX)
+            for action in ('stop', 'start', 'restart', 'verify'):
+                self.assertNotEqual(self.call(svc, action), 0)
+            self.assertFalse(self.pidfile.exists())
+            self.assertTrue(os.path.samefile(self.singleton, singleton.fileno()))
+        # Even the same executable name without the singleton is insufficient.
+        other = self.base / 'bin/epnfiles'
+        shutil.copy(shutil.which('busybox'), other)
+        proc = subprocess.Popen(['sleep', '15'], executable=other)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.pidfile.write_text(f'{proc.pid}\n')
+        for action in ('stop', 'start', 'restart', 'verify'):
+            self.assertNotEqual(self.call(svc, action), 0)
+            self.assertIsNone(proc.poll())
+            self.assertEqual(int(self.pidfile.read_text()), proc.pid)
+
+        impostor = self.command('other/S98epnfiles', 'read -r line')
+        proc = subprocess.Popen([impostor, 'await'], stdin=subprocess.PIPE)
+        self.addCleanup(proc.stdin.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.pidfile.write_text(f'{proc.pid}\n')
+        self.assertNotEqual(self.call(svc, 'stop'), 0)
+        self.assertIsNone(proc.poll())
+
+    def test_file_service_await_idempotent(self):
+        svc = self.file_service()
+        self.assertEqual(self.call(svc, 'start'), 0)
+        pid = int(self.pidfile.read_text())
+        self.assertEqual(self.call(svc, 'start'), 0)
+        self.assertEqual(int(self.pidfile.read_text()), pid)
+        self.assertNotEqual(self.call(svc, 'verify'), 0)
+        self.assertEqual(self.call(svc, 'stop'), 0)
+        self.assertFalse(Path(f'/proc/{pid}/exe').exists())
 
     def test_late_daemons(self):
         for script, command in [('S98epnfiles', 'epnfiles'), ('S99usbaio', 'usb_aio_handler')]:

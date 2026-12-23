@@ -1,6 +1,7 @@
 #!/bin/sh
 pidfile=/var/run/epnfiles.pid
 daemon=/usr/bin/epnfiles
+singleton=/var/run/epnfiles.lock
 
 if [ "$1" = await ]; then
     # Retain one PID while waiting for the live link and across exec.
@@ -12,29 +13,77 @@ fi
 # signal it before that lock is released.
 exec 9>/var/run/epnfiles-service.lock || exit 1
 flock -x 9 || exit 1
+script=$(readlink -f "$0") || exit 1
+pid=
+if [ -s "$pidfile" ]; then
+    pid=$(cat "$pidfile") || exit 1
+    case "$pid" in ''|*[!0-9]*|0*|1) exit 1 ;; esac
+fi
+
+alive() {
+    [ -n "$pid" ] && [ -e "/proc/$pid/exe" ]
+}
+owns_lock() {
+    for fd in /proc/"$pid"/fd/*; do
+        [ "$fd" -ef "$singleton" ] || continue
+        grep -q "FLOCK .* WRITE $pid " "/proc/$pid/fdinfo/${fd##*/}" && return 0
+    done
+    return 1
+}
+unlocked() {
+    [ ! -e "$singleton" ] || (flock -n 8) 8<"$singleton"
+}
 running() {
-    start-stop-daemon -K -q -t -p "$pidfile" -n S98epnfiles ||
-        start-stop-daemon -K -q -t -p "$pidfile" -x "$daemon"
+    # The live link can change while the old process still owns the lock.
+    if start-stop-daemon -K -q -t -p "$pidfile" -n S98epnfiles &&
+        [ "$(tr '\0' ' ' < "/proc/$pid/cmdline")" = "/bin/sh $script await " ]; then return 0; fi
+    { [ "/proc/$pid/exe" -ef "$daemon" ] ||
+        start-stop-daemon -K -q -t -p "$pidfile" -n epnfiles; } && owns_lock
+}
+verify() {
+    # BusyBox -x also accepts argv[0], identical across a live link swap.
+    n=0
+    while alive; do
+        if [ "/proc/$pid/exe" -ef /run/epass-packages/live/files/epnfiles ] &&
+            owns_lock; then return 0; fi
+        [ "$n" -lt 20 ] || break
+        sleep .1
+        n=$((n+1))
+    done
+    return 1
 }
 start() {
-    running && return 0
-    "$0" await </dev/null >/dev/null 2>&1 9>&- &
-    echo $! > "$pidfile"
+    alive && return 0
+    unlocked || return 1
+    exec 8>"$pidfile" || return 1
+    "$script" await </dev/null >/dev/null 2>&1 8>&- 9>&- &
+    pid=$!
+    echo "$pid" >&8 || { stop; return 1; }
 }
 stop() {
-    if running; then
-        kill "$(cat "$pidfile")" || return 1
+    if alive; then
+        kill "$pid" || return 1
         n=0
-        while running; do
+        while alive; do
             [ "$n" -lt 40 ] || return 1
             sleep .1
             n=$((n+1))
         done
     fi
+    unlocked || return 1
+    pid=
     rm -f "$pidfile"
 }
+# A just-forked await may be between exec and taking the singleton lock.
+# Never signal or replace an unrecognised live pidfile holder.
+n=0
+while [ "$1" != verify ] && alive && ! running; do
+    [ "$n" -lt 5 ] || exit 1
+    sleep .1
+    n=$((n+1))
+done
 case "$1" in
-    start|stop) "$1" ;;
+    start|stop|verify) "$1" ;;
     restart) stop && start ;;
-    *) echo "用法：$0 {start|stop|restart}"; exit 1 ;;
+    *) echo "用法：$0 {start|stop|restart|verify}"; exit 1 ;;
 esac
