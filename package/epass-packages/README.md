@@ -23,3 +23,38 @@
 - `prepare` 接受包长 `bytes`、本次开机标识 `boot` 和唯一挂载号 `mount`。新客户端校验暂存路径与目标盘。重新挂载或重启后请刷新目录再选卡，旧作业不能转到另一张卡。
 - 提交前中断可用相同的 `job`、`storage` 和 `scope` 发送 `discard`。已提交则使用 `poll`。派发失败仅在原上传仍有效时可重试。若提示 `cleanupPending`，请重新插入原卡，在下一次准备 SD 任务时检查回收结果。
 - 开机和准备任务时会整理记录。未提交及派发失败的任务在重启或满 24 小时后的整理时回收，活动任务受锁保护。整理后保留最近 64 条已结束记录，最多同时保留 64 个未结束或可重试任务。卡上只自动清理带安装器标记的任务目录，拔卡期间遗留的目录可在原卡下次准备任务时回收。
+
+## 检查应用目录发布
+
+在 Buildroot 源码根目录执行以下主机回归。需要 Python 3、Pillow、fakeroot、
+支持 `mkpkg` 的 apk 及 Jansson、JPEG、PNG 开发库。测试默认从
+`../packages/srgnboot` 读取 `sha256.c` 和 `sha256.h`，文件不全时尝试
+`../srgnboot`。也可设置 `SRGNBOOT_DIR` 指向完整源码目录。
+
+```sh
+t=package/epass-packages/tests
+o=package/epass-operators/src
+s=$(python3 "$t/installer_sources.py")
+tmp=$(mktemp -d)
+cc -Wall -Wextra -Werror -Os -ffunction-sections -I"$s" -I"$o" \
+  "$t/test_publication.c" "$s/sha256.c" "$o/thumbnail.c" \
+  -Wl,--gc-sections -ljansson -ljpeg -lpng -o "$tmp/publication"
+PUBLICATION_BIN="$tmp/publication" python3 "$t/test_publication.py"
+```
+
+板端检查时，用目标交叉编译器生成上述 `publication`，并将
+`"$t/test_transactions.c"` 链接 `-ljansson` 生成 `"$tmp/transactions"`。
+在主机执行 `TEST_DIR="$tmp" python3 "$t/test_publication.py"`，把该目录中的文件
+复制到设备新建的 `/tmp/epass-publication-XXXXXXXX` 临时目录，进入目录并运行
+`sh run-publication.sh`。每轮使用新的空目录。测试只在临时目录中解包、交换目录和
+检查事务，不安装到实际应用目录。
+
+无线文件服务兼容性检查使用实际文件请求处理逻辑。在源码根目录执行以下命令，
+确认原清单和发布后的清单都返回普通文件类型与实际长度，其他符号链接保持原样。
+
+```sh
+tmp=$(mktemp -d)
+cc -Wall -Wextra -Werror -Os -Iboard/rhodesisland/epass-next/src \
+  package/epass-packages/tests/test_catalog_file.c -o "$tmp/catalog_file"
+(cd "$tmp" && ./catalog_file)
+```

@@ -13,6 +13,7 @@
 #define RUN "/run/epass-packages"
 #define CATALOG RUN "/catalog.json"
 #define LIVE RUN "/live"
+#define SNAPSHOT LIVE "/catalog.json"
 #define BASE "/rom/usr/lib/epass"
 #define BUILTINS "/rom/usr/share/epass/packages.json"
 #define NAND "/overlay/packages"
@@ -61,6 +62,7 @@ int package_record(json_t *row, const char *root, const char *sub, const char *i
 json_t *installed(const char *root, json_t *rom);
 json_t *lookup(json_t *items, const char *id, const char *source);
 void catalog_icons(json_t *items);
+void prune_icons(json_t *items);
 bool newer(const char *v, const char *old);
 bool selected_override(json_t *row, json_t *builtin);
 int set_override(json_t *row, json_t *builtin, bool enabled);

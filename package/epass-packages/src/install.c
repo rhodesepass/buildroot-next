@@ -299,7 +299,7 @@ static int change(json_t *req, json_t *result)
     if (!rc && builtin) rc=set_override(record,builtin,below_rom);
     if (!rc) rc=refresh_candidate(marker);
     if (!rc) {
-        json_auto_t *cat=read_json(CATALOG);
+        json_auto_t *cat=read_json(SNAPSHOT);
         json_t *items=json_object_get(cat,"items");
         json_t *item=lookup(items,id,storage);
         if (!json_is_array(items) || (remove ? item!=NULL :

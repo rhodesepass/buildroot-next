@@ -98,6 +98,15 @@ touch "$BASE/once"; exit 1''')
         self.assertFalse((self.base / 'initialized').exists())
         self.assertTrue(conflict.is_dir())
 
+    def test_preserve_published_generation(self):
+        svc = self.script('S01app')
+        (self.base / 'live/catalog.json').write_text('{}')
+        link = self.base / 'live/drm_app'
+        link.symlink_to('published')
+        self.assertEqual(self.call(svc, 'supervise'), 1)
+        self.assertEqual(os.readlink(link), 'published')
+        self.assertFalse((self.base / 'initialized').exists())
+
     def test_file_service_control_while_singleton_is_held(self):
         # Model the lock held by the live epnfiles process. The init script
         # must still be able to check a running instance and request a stop.

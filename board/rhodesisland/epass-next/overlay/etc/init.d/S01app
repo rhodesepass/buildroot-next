@@ -46,8 +46,13 @@ mtp_rescue() {
     exit 1
 }
 
-rom_fallback() {
-    mkdir -p "$LIVE" || return 1
+rom_fallback() (
+    [ ! -L "$LIVE" ] && mkdir -p "$LIVE" || return 1
+    exec 7>"$LIVE/../lock" || return 1
+    flock -x 7 || return 1
+    # A concurrent or earlier successful refresh already published this
+    # generation. Never overwrite its component links behind its snapshot.
+    [ ! -f "$LIVE/catalog.json" ] && [ ! -f "$LIVE/../catalog.json" ] || return 0
     for item in drm_app files usb fonts display quick_start; do
         src=/rom/usr/lib/epass/components/$item
         [ "$item" != quick_start ] || src=/rom/usr/lib/epass/apps/$item
@@ -55,7 +60,7 @@ rom_fallback() {
         [ -L "$LIVE/$item" ] || [ ! -e "$LIVE/$item" ] || return 1
         ln -sfn "$src" "$LIVE/$item" || return 1
     done
-}
+)
 
 entries_ready() {
     for path in drm_app/app_720 files/epnfiles usb/usb_aio_handler usb/usbaioctl \

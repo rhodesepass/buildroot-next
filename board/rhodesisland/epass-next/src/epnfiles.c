@@ -41,6 +41,9 @@
 #ifndef EPASSCTL_PATH
 #define EPASSCTL_PATH "/usr/bin/epassctl"
 #endif
+#ifndef EPASS_CATALOG_PATH
+#define EPASS_CATALOG_PATH "/run/epass-packages/catalog.json"
+#endif
 #ifndef EPASS_APP_PATH
 #define EPASS_APP_PATH "/run/epass-packages/live/drm_app/app_720"
 #endif
@@ -565,6 +568,21 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         break;
     case FS_STAT:
         if (upload ? fstat(upload->file, &status) : fstatat(src.dir, src.name, &status, AT_SYMLINK_NOFOLLOW)) { error = errno; break; }
+        /* Wireless readers require a regular file and its exact size.
+         * Only the manager's public alias represents a catalog snapshot. */
+        if (S_ISLNK(status.st_mode) && !strcmp(path, EPASS_CATALOG_PATH)) {
+            static const char snapshot[] = "live/catalog.json";
+            char link[sizeof(snapshot)];
+            ssize_t n = readlinkat(src.dir, src.name, link, sizeof(link));
+            if (n < 0) { error = errno; break; }
+            if (n == (ssize_t)sizeof(snapshot) - 1 && !memcmp(link, snapshot, n)) {
+                int live = openat(src.dir, "live", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (live < 0) { error = errno; break; }
+                if (fstatat(live, "catalog.json", &status, AT_SYMLINK_NOFOLLOW)) error = errno;
+                close(live);
+                if (error) break;
+            }
+        }
 stat_reply:
         put64(out + HEADER, status.st_size);
         put64(out + HEADER + 8, status.st_mtime);

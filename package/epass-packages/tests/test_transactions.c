@@ -61,7 +61,7 @@ int refresh_candidate(const char *pending)
     if (mode==REFRESH) return EIO;
     json_auto_t *list=json_pack("{s:o}", "items",
         (db && mode!=MISSING) || mode==WRONG_REMOVE ? json_pack("[o]",record()) : json_array());
-    return atomic_json(CATALOG,list,false);
+    return atomic_json(SNAPSHOT,list,false);
 }
 
 int execute(char **out,const char *const a[])
@@ -101,7 +101,7 @@ int main(int argc,char **argv)
     assert(argc==2);
     mode=atoi(argv[1]);
     bool remove=mode==REMOVE || mode==WRONG_REMOVE;
-    assert(!mkdirs(RUN) && !mkdirs(NAND "/lib/apk/db") && !mkdirs(QUEUE "/x"));
+    assert(!mkdirs(LIVE) && !mkdirs(NAND "/lib/apk/db") && !mkdirs(QUEUE "/x"));
     json_auto_t *rom=json_pack("{s:[o]}","items",record());
     assert(!atomic_json(NAND "/lib/apk/db/installed",rom,false));
     assert(!atomic_json(BUILTINS,rom,false));

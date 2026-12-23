@@ -5,6 +5,8 @@
 #include <arpa/inet.h>
 #include <mtd/mtd-user.h>
 #include <sys/ioctl.h>
+#include <sys/syscall.h>
+#include <linux/fs.h>
 
 static void read_line(const char *path, char *buf, size_t size)
 {
@@ -252,14 +254,95 @@ static void manual(json_t *items, const char *base, const char *source)
     closedir(d);
 }
 
-static int publish_target(const char *id, const char *path)
+#define CANDIDATE RUN "/.next-live"
+#define CATALOG_LINK "live/catalog.json"
+
+/* Existing installations may have an ordinary catalog beside live. Preserve
+ * its inode while moving readers to the stable alias before the first swap. */
+static int prepare_alias(void)
 {
-    if (!valid_id(id)) return EINVAL;
-    char link[128], tmp[160];
-    snprintf(link,sizeof(link),LIVE "/%s",id);
-    snprintf(tmp,sizeof(tmp),"%s.%ld",link,(long)getpid());
+    struct stat snapshot,old;
+    if (!lstat(CATALOG,&old)) {
+        if (S_ISLNK(old.st_mode)) {
+            char target[sizeof(CATALOG_LINK)];
+            ssize_t len=readlink(CATALOG,target,sizeof(target));
+            return len==(ssize_t)sizeof(CATALOG_LINK)-1 && !memcmp(target,CATALOG_LINK,len) ? 0 : EINVAL;
+        }
+        if (!S_ISREG(old.st_mode)) return EINVAL;
+        if (link(CATALOG,SNAPSHOT) &&
+            (errno!=EEXIST || lstat(SNAPSHOT,&snapshot) ||
+             old.st_dev!=snapshot.st_dev || old.st_ino!=snapshot.st_ino)) return EEXIST;
+    } else if (errno!=ENOENT) return errno;
+
+    const char *tmp=RUN "/.next-catalog-link";
     unlink(tmp);
-    if (symlink(path,tmp) || rename(tmp,link)) return errno;
+    if (symlink(CATALOG_LINK,tmp)) return errno;
+    if (!rename(tmp,CATALOG)) return 0;
+    int err=errno;
+    unlink(tmp);
+    return err;
+}
+
+/* A killed publisher can leave either the uncommitted candidate or the
+ * retired generation here. Never walk component links or remove directories. */
+static int check_generation(const char *path, bool discard)
+{
+    int fd=open(path,O_DIRECTORY|O_NOFOLLOW|O_RDONLY|O_CLOEXEC);
+    if (fd<0) return errno==ENOENT ? 0 : errno;
+    DIR *d=fdopendir(fd);
+    if (!d) { int err=errno; close(fd); return err; }
+    int err=0;
+    struct dirent *entry;
+    while (!err) {
+        errno=0;
+        entry=readdir(d);
+        if (!entry) { err=errno; break; }
+        const char *name=entry->d_name;
+        if (!strcmp(name,".") || !strcmp(name,"..")) continue;
+        struct stat st;
+        if (fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)) { err=errno; break; }
+        bool snapshot=!strcmp(name,"catalog.json") ||
+                      (discard && !strncmp(name,"catalog.json.",13) && strlen(name)==19);
+        if (!(S_ISLNK(st.st_mode) && valid_id(name)) && !(S_ISREG(st.st_mode) && snapshot))
+            err=EEXIST;
+        else if (discard && unlinkat(fd,name,0)) err=errno;
+    }
+    closedir(d);
+    if (!err && discard && rmdir(path)) err=errno;
+    return err;
+}
+
+static int publish_snapshot(json_t *cat, json_t *items, json_int_t sd)
+{
+    int err=check_generation(LIVE,false);
+    if (!err) err=check_generation(CANDIDATE,true);
+    if (err) return err;
+    if (mkdir(CANDIDATE,0755)) return errno;
+    size_t i;
+    json_t *row;
+    EACH(items,i,row) {
+        const char *id=str(row,"id");
+        if (!yes(row,"selected") ||
+            (strcmp(str(row,"kind"),"component") && strcmp(id,"quick_start"))) continue;
+        if (!valid_id(id)) return EINVAL;
+        char target[PATHBUF];
+        if (snprintf(target,sizeof(target),CANDIDATE "/%s",id)>=(int)sizeof(target))
+            return ENAMETOOLONG;
+        if (symlink(str(row,"path"),target)) return errno;
+    }
+    catalog_icons(items);
+    err=atomic_json(CANDIDATE "/catalog.json",cat,false);
+    if (err) return err;
+    err=prepare_alias();
+    if (err) return err;
+    if (sd!=mount_id()) return ESTALE;
+    /* The manager lock covers all writers. Readers still use live/<id> and
+     * catalog.json, both selected by this single kernel operation. */
+    if (syscall(SYS_renameat2,AT_FDCWD,CANDIDATE,AT_FDCWD,LIVE,RENAME_EXCHANGE))
+        return errno;
+    prune_icons(items);
+    /* A cleanup failure must not turn a committed change into a failed one. */
+    (void)check_generation(CANDIDATE,true);
     return 0;
 }
 
@@ -303,17 +386,10 @@ int refresh_candidate(const char *pending)
         append(items,copy,"debug",path,"");
     }
     if (sd != mount_id()) return ESTALE;
-    EACH(items,i,row) {
-        if (yes(row,"selected") && (!strcmp(str(row,"kind"),"component") ||
-                !strcmp(str(row,"id"),"quick_start"))) {
-            if ((err=publish_target(str(row,"id"),str(row,"path")))) return err;
-        }
-    }
-    catalog_icons(items);
-    if (sd != mount_id()) return ESTALE;
     json_auto_t *cat = json_pack("{s:i,s:i,s:I,s:o,s:O}", "schema",3,"abi",ABI,"sdMount",sd,
                                 "firmware",firmware(),"items",items);
+    if (!cat) return ENOMEM;
     char boot[38];
     if (sd && boot_id(boot)) put(cat,"sdBoot",boot);
-    return atomic_json(CATALOG,cat,false);
+    return publish_snapshot(cat,items,sd);
 }

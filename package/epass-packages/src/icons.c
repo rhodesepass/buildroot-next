@@ -79,13 +79,24 @@ out:
 void catalog_icons(json_t *items)
 {
     if (mkdirs(ICON_DIR)) return;
-    json_auto_t *used=json_object();
     size_t i;
     json_t *row;
     EACH(items,i,row) {
         if (!*str(row,"icon") || !strcmp(str(row,"state"),"repair")) continue;
         publish_icon(row);
-        if (*str(row,"iconVersion")) json_object_set_new(used,str(row,"iconVersion"),json_true());
+    }
+}
+
+/* A failed scan must never invalidate the currently published catalog. */
+void prune_icons(json_t *items)
+{
+    json_auto_t *used=json_object();
+    if (!used) return;
+    size_t i;
+    json_t *row;
+    EACH(items,i,row) {
+        const char *digest=str(row,"iconVersion");
+        if (*digest && json_object_set_new(used,digest,json_true())) return;
     }
     DIR *dir=opendir(ICON_DIR);
     if (!dir) return;
