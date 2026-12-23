@@ -1,24 +1,40 @@
 #!/bin/sh
+pidfile=/var/run/epnfiles.pid
+daemon=/usr/bin/epnfiles
 
-case "$1" in
-    start)
+if [ "$1" = await ]; then
+    # Retain one PID while waiting for the live link and across exec.
+    while [ ! -x "$daemon" ]; do sleep 1; done
+    exec "$daemon"
+fi
+
+# epnfiles holds epnfiles.lock for its lifetime. Stop must be able to
+# signal it before that lock is released.
+exec 9>/var/run/epnfiles-service.lock || exit 1
+flock -x 9 || exit 1
+running() {
+    start-stop-daemon -K -q -t -p "$pidfile" -n S98epnfiles ||
+        start-stop-daemon -K -q -t -p "$pidfile" -x "$daemon"
+}
+start() {
+    running && return 0
+    "$0" await </dev/null >/dev/null 2>&1 9>&- &
+    echo $! > "$pidfile"
+}
+stop() {
+    if running; then
+        kill "$(cat "$pidfile")" || return 1
         n=0
-        while [ ! -x /usr/bin/epnfiles ] && [ "$n" -lt 80 ]; do
-            sleep 0.1
+        while running; do
+            [ "$n" -lt 40 ] || return 1
+            sleep .1
             n=$((n+1))
         done
-        start-stop-daemon -S -b -m -p /var/run/epnfiles.pid -x /usr/bin/epnfiles </dev/null >/dev/null 2>&1
-        ;;
-    stop)
-        start-stop-daemon -K -p /var/run/epnfiles.pid -x /usr/bin/epnfiles
-        rm -f /var/run/epnfiles.pid
-        ;;
-    restart)
-        "$0" stop
-        "$0" start
-        ;;
-    *)
-        echo "用法：$0 {start|stop|restart}"
-        exit 1
-        ;;
+    fi
+    rm -f "$pidfile"
+}
+case "$1" in
+    start|stop) "$1" ;;
+    restart) stop && start ;;
+    *) echo "用法：$0 {start|stop|restart}"; exit 1 ;;
 esac

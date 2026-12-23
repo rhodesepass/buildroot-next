@@ -48,6 +48,10 @@ supervise() {
     done
     [ "$stopping" = 1 ] || [ -f "$MTP_RESCUE" ] || pause "$POST_APP_DELAY"
     while [ "$stopping" = 0 ]; do
+        if [ ! -x "$DAEMON" ]; then
+            pause 1
+            continue
+        fi
         "$DAEMON" &
         child=$!
         echo "$child" > "$PIDFILE"
@@ -66,7 +70,6 @@ running() {
 }
 
 start() {
-    [ -x "$DAEMON" ] || return 0
     if running "$SUPERVISOR_PIDFILE" -n S99usbaio || running "$PIDFILE" -x "$DAEMON"; then
         return 0
     fi

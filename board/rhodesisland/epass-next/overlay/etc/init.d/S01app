@@ -46,6 +46,26 @@ mtp_rescue() {
     exit 1
 }
 
+rom_fallback() {
+    mkdir -p "$LIVE" || return 1
+    for item in drm_app files usb fonts display quick_start; do
+        src=/rom/usr/lib/epass/components/$item
+        [ "$item" != quick_start ] || src=/rom/usr/lib/epass/apps/$item
+        # BusyBox ln without -T creates a nested link inside a real directory.
+        [ -L "$LIVE/$item" ] || [ ! -e "$LIVE/$item" ] || return 1
+        ln -sfn "$src" "$LIVE/$item" || return 1
+    done
+}
+
+entries_ready() {
+    for path in drm_app/app_720 files/epnfiles usb/usb_aio_handler usb/usbaioctl \
+                display/epass-remote-disp quick_start/quick_start; do
+        [ -f "$LIVE/$path" ] && [ -x "$LIVE/$path" ] || return 1
+    done
+    [ -d "$LIVE/fonts/epass" ] && [ -d "$LIVE/drm_app/res" ] &&
+        [ -f "$LIVE/display/drivers.iso" ]
+}
+
 supervise() {
     rm -f "$MTP_RESCUE"
     cd "$APP_DIR" || exit 1
@@ -74,15 +94,11 @@ supervise() {
     APP=$LIVE/drm_app/app_720
     [ -z "$sd_pid" ] || wait "$sd_pid"
     if [ ! -e /run/epass-packages/initialized ]; then
-        if ! /rom/usr/bin/epass-packages boot; then
+        if ! /rom/usr/bin/epass-packages boot || ! entries_ready; then
             log "package catalog unavailable; using ROM"
-            mkdir -p "$LIVE"
-            for item in drm_app files usb fonts display; do
-                ln -sfn "/rom/usr/lib/epass/components/$item" "$LIVE/$item"
-            done
-            ln -sfn /rom/usr/lib/epass/apps/quick_start "$LIVE/quick_start"
+            rom_fallback && entries_ready || mtp_rescue "incomplete ROM fallback"
         fi
-        touch /run/epass-packages/initialized
+        touch /run/epass-packages/initialized || log "catalog marker unavailable"
     fi
     log "using $APP"
 
@@ -152,43 +168,58 @@ supervise() {
     rm -f "$PIDFILE"
 }
 
+if [ "$1" = supervise ]; then
+    supervise
+    exit
+fi
+
+# Serialize changes but never let the daemons inherit the lock.
+exec 9>/var/run/epass-app.lock || exit 1
+flock -x 9 || exit 1
+group=
+if [ -s "$PIDFILE" ]; then
+    read -r pid < "$PIDFILE"
+    case "$pid" in ''|*[!0-9]*|0|1) exit 1 ;; esac
+    group=-$pid
+fi
+running() {
+    [ -n "$group" ] && { kill -0 "$group" 2>/dev/null || kill -0 "$pid" 2>/dev/null; }
+}
+
+start() {
+    # A surviving foreground process must also block start after a failed stop.
+    [ ! -f /var/run/epass-stopping ] || ! running || return 1
+    rm -f /var/run/epass-stopping
+    start-stop-daemon -S -o -b -m -p /var/run/epass-operators.pid -x /usr/bin/epass-operators -- watch </dev/null >/dev/null 2>&1 9>&- || return 1
+    start-stop-daemon -S -o -b -m -p /var/run/epass-time.pid -x /usr/bin/epnbmc -- time-sync </dev/null >/dev/null 2>&1 9>&- || return 1
+    if ! running; then
+        # appstart execs the selected application. It and the wireless receiver
+        # remain in the supervisor's session even when its leader exits.
+        setsid "$0" supervise </dev/null >/dev/null 2>&1 9>&- &
+        echo $! > "$PIDFILE" || return 1
+    fi
+}
+
+stop() {
+    touch /var/run/epass-stopping || return 1
+    if running; then
+        kill -TERM "$group" 2>/dev/null || kill -TERM "$pid" 2>/dev/null
+    fi
+    start-stop-daemon -K -o -p /var/run/epass-operators.pid -x /usr/bin/epass-operators
+    start-stop-daemon -K -o -p /var/run/epass-time.pid -x /usr/bin/epnbmc
+    n=0
+    while running || pidof app_720 quick_start epass-remote-disp >/dev/null 2>&1; do
+        [ "$n" -lt 40 ] || return 1
+        sleep 0.1
+        n=$((n+1))
+    done
+    rm -f /var/run/epass-operators.pid /var/run/epass-time.pid "$PIDFILE" \
+          "$QUICK_START_ACTIVE" /var/run/epass-stopping
+    group=
+}
+
 case "$1" in
-    supervise)
-        supervise
-        exit
-        ;;
-    start)
-        if [ -s "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE")" 2>/dev/null; then exit 0; fi
-        # 启动通过 USB 调用时，用子脚本 exec 触发 FD_CLOEXEC，避免 ash 保留原管道 FD。
-        start-stop-daemon -S -b -m -p /var/run/epass-operators.pid -x /usr/bin/epass-operators -- watch </dev/null >/dev/null 2>&1
-        "$0" supervise </dev/null >/dev/null 2>&1 &
-        echo $! > "$PIDFILE"
-        start-stop-daemon -S -b -m -p /var/run/epass-time.pid -x /usr/bin/epnbmc -- time-sync </dev/null >/dev/null 2>&1
-        ;;
-    stop)
-        start-stop-daemon -K -p /var/run/epass-operators.pid -x /usr/bin/epass-operators
-        rm -f /var/run/epass-operators.pid
-        start-stop-daemon -K -p /var/run/epass-time.pid -x /usr/bin/epnbmc
-        rm -f /var/run/epass-time.pid
-        [ -f "$PIDFILE" ] && kill "$(cat "$PIDFILE")" 2> /dev/null
-        rm -f "$PIDFILE" "$QUICK_START_ACTIVE"
-        # 只有一个屏型进程会存在，killall 对其余名字返回失败。
-        killall app_720 quick_start 2> /dev/null || :
-        n=0
-        while pidof app_720 quick_start >/dev/null 2>&1; do
-            [ "$n" -lt 40 ] || exit 1
-            sleep 0.1
-            n=$((n+1))
-        done
-        exit 0
-        ;;
-    restart)
-        "$0" stop
-        sleep 1
-        "$0" start
-        ;;
-    *)
-        echo "Usage: $0 {start|stop|restart}"
-        exit 1
-        ;;
+    start|stop) "$1" ;;
+    restart) stop && sleep 1 && start ;;
+    *) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
 esac
