@@ -14,9 +14,6 @@ import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 BR = PACKAGE.parents[1]
-SRGNBOOT = BR.parent / "packages/srgnboot"
-if not SRGNBOOT.exists():
-    SRGNBOOT = BR.parent / "srgnboot"
 OUT = BR / "output"
 HOST = OUT / "host"
 APK_HOST = Path(os.getenv("APK_HOST", HOST / "bin/apk"))
@@ -163,13 +160,15 @@ class PackageTest(unittest.TestCase):
                         self.assertTrue(row["version"].startswith(row["app_ver"]+"-r"))
 
     def test_feed(self):
+        srgnboot = Path(subprocess.check_output(
+            [sys.executable, PACKAGE / "tests/installer_sources.py"], text=True).strip())
         with tempfile.TemporaryDirectory(dir="/var/tmp") as work:
             work = Path(work)
             for d in ("data","run","test","rom"):
                 (work/d).mkdir()
             subprocess.run(["cc","-Wall","-Wextra","-Werror","-Os",
-                            "-I",SRGNBOOT,"-I",BR/"package/epass-operators/src",
-                            SRGNBOOT/"sha256.c",BR/"package/epass-operators/src/thumbnail.c",
+                            "-I",srgnboot,"-I",BR/"package/epass-operators/src",
+                            srgnboot/"sha256.c",BR/"package/epass-operators/src/thumbnail.c",
                             *sorted((PACKAGE/"src").glob("*.c")),"-ljansson","-lpng","-ljpeg","-o",work/"test/manager"],check=True)
             with tarfile.open(OUT/"images/rootfs.tar") as t:
                 t.extractall(work/"rom",members=[m for m in t if m.name.startswith(
