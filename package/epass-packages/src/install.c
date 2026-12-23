@@ -308,7 +308,11 @@ static int change(json_t *req, json_t *result)
             rc=EBADMSG;
     }
     if (!rc && sd && mount_id()!=mount) rc=ESTALE;
-    if (!rc) json_object_set_new(result,"verified",json_true());
+    if (!rc) {
+        json_object_set_new(result,"verified",json_true());
+        /* A missing key means activation was never reached. */
+        json_object_set_new(result,"activated",json_false());
+    }
     if (!rc && service && run(NULL,service,"start")) rc=EIO;
     if (!rc && unlink(marker)) rc=errno;
     if (!rc) {

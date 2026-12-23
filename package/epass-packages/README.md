@@ -10,7 +10,7 @@
 
 同版本修复使用随固件提供的 `apk add --reinstall` 直接重装本地包，避免先卸载导致原记录消失。固件要同时更新板端 apk 和作业管理器。
 
-作业详情保存在 `/overlay/persist/packages/jobs/<作业号>/status.json`。其中 `applied=true` 表示安装或移除命令已成功，`verified=true` 表示新目录通过核验，`activated=true` 表示关联服务启动命令和收尾完成。普通应用收到 `reloadPending` 时，请重新打开应用列表。
+作业详情保存在 `/overlay/persist/packages/jobs/<作业号>/status.json`。`applied=true` 表示安装或移除命令已成功，`verified=true` 表示新目录通过核验。核验通过后进入启用阶段，服务启动或清除标记失败时明确返回 `activated=false`。完成启用和收尾后才返回 `activated=true`。未进入启用阶段或读到旧版失败回执时可缺少该字段，请同时检查错误码、恢复标记和实际服务。普通应用收到 `reloadPending` 时，请重新打开应用列表。
 
 如果包已写入但校验、启用或收尾失败，结果会明确提示已执行的操作。系统保留安装根内的 `.pending-<应用标识>` 标记，重新扫描时会停用未完成的副本，内置组件可回到只读版。此操作不会还原已写入的包文件。先核对目录和服务，需要时用修复功能重新安装。若包已经移除，请勿重复移除。服务启动命令成功只表示脚本接受了启动请求。
 

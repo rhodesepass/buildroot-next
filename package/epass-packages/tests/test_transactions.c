@@ -18,12 +18,22 @@
 #undef execute
 #define sleep(n) ((void)(n))
 #include "../src/staging.c"
+static int clear_marker(const char *path);
+#define unlink clear_marker
 #include "../src/install.c"
+#undef unlink
 
-enum fault { OK, REFRESH, MISSING, START, REINSTALL, REMOVE, WRONG_REMOVE };
+enum fault { OK, REFRESH, MISSING, START, REINSTALL, REMOVE, WRONG_REMOVE, CLEAR, PRECHECK };
 static enum fault mode;
 static int adds, deletes, starts, stops, fallback;
 static bool db=true;
+
+static int clear_marker(const char *path)
+{
+    assert(!strcmp(path,MARKER));
+    if (mode==CLEAR) { errno=EIO; return -1; }
+    return unlink(path);
+}
 
 static json_t *record(void)
 {
@@ -80,7 +90,7 @@ int execute(char **out,const char *const a[])
             deletes++; db=false; return 0;
         }
         assert(!strcmp(a[11],"add") && !strcmp(a[14],"--reinstall"));
-        if (a[17]) return 0;
+        if (a[17]) return mode==PRECHECK ? EIO : 0;
         assert(!access(MARKER,F_OK));
         adds++;
         return mode==REINSTALL ? EIO : 0;
@@ -112,13 +122,35 @@ int main(int argc,char **argv)
     json_auto_t *s=read_json("result.json");
     int err=json_integer_value(json_object_get(s,"error"));
     bool success=mode==OK || mode==REMOVE;
-    assert(!yes(s,"pending") && (err==0)==success && !access(MARKER,F_OK)==!success);
+    json_t *active=json_object_get(s,"activated");
+    assert(json_is_false(json_object_get(s,"pending")) && (err==0)==success);
+    if (mode==PRECHECK) {
+        assert(!active && !json_object_get(s,"applied") && !json_object_get(s,"verified"));
+        assert(!adds && !deletes && !stops && !starts && !fallback && access(MARKER,F_OK));
+        puts("precheck failed before activation");
+        return 0;
+    }
+    bool activating=mode==START || mode==CLEAR;
+    assert(!access(MARKER,F_OK)==!success);
     assert(yes(s,"applied")== (mode!=REINSTALL));
-    assert(yes(s,"activated")==success && yes(s,"recoveryRequired")==!success);
-    assert(yes(s,"verified")== (success || mode==START));
-    assert(fallback==!success && stops==1 && starts==1+(mode==START));
+    assert(success ? json_is_true(active) : activating ? json_is_false(active) : !active);
+    assert(yes(s,"recoveryRequired")==!success);
+    assert(yes(s,"verified")== (success || activating));
+    assert(fallback==!success && stops==1 && starts==1+activating);
     assert(deletes==remove && adds==!remove && db==!remove);
     if (!success && mode!=REINSTALL) assert(strstr(str(s,"message"),"已"));
-    printf("mode=%d err=%d db=%d applied=%d verified=%d active=%d fallback=%d\n",
-           mode,err,db,yes(s,"applied"),yes(s,"verified"),yes(s,"activated"),fallback);
+    printf("mode=%d err=%d db=%d applied=%d verified=%d active=%s fallback=%d\n",
+           mode,err,db,yes(s,"applied"),yes(s,"verified"),active?(success?"true":"false"):"absent",fallback);
+    if (activating) {
+        assert(err==EIO);
+        mode=OK;
+        assert(!mkdirs(QUEUE "/y") && !atomic_json(QUEUE "/y/image.eppk",rom,false));
+        put(req,"job","y");
+        assert(!worker(req,"repair.json"));
+        json_auto_t *fixed=read_json("repair.json");
+        assert(json_integer_value(json_object_get(fixed,"error"))==0 && access(MARKER,F_OK));
+        assert(json_is_true(json_object_get(fixed,"activated")) && !yes(fixed,"recoveryRequired"));
+        assert(adds==2 && stops==2 && starts==3);
+        puts("same-version repair activated and cleared marker");
+    }
 }
