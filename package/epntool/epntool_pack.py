@@ -117,7 +117,16 @@ def create_feed(feed, rows, system=False):
             with tempfile.TemporaryDirectory(dir=staged) as tree:
                 base = Path(tree)
                 sub = "app" if row["kind"] == "app" else "components"
-                shutil.copytree(directory, base / sub / row["id"])
+                staged_app = base / sub / row["id"]
+                shutil.copytree(directory, staged_app)
+                if row["kind"] == "app":
+                    config_path = staged_app / "appconfig.json"
+                    config = json.loads(config_path.read_bytes())
+                    if str(uuid.UUID(config["uuid"])) != row["uuid"]:
+                        raise ValueError(f"application UUID changed while packaging {directory}")
+                    if config["uuid"] != row["uuid"]:
+                        config["uuid"] = row["uuid"]
+                        dump(config_path, config)
                 for f in [base, *base.rglob("*")]:
                     if f.is_dir():
                         f.chmod(0o755)
