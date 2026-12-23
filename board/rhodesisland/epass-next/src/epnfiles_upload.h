@@ -15,13 +15,17 @@
 struct upload {
     char *path;
     char part[sizeof("part-") + 16];
-    int stage, file, parent;
+    int stage, file, parent, mount;
     char *target;
     int original, events;
     struct stat before;
     int64_t updated;
+    bool cancelling;
 };
-static struct upload uploads[16];
+/* One mount with stuck cancellations must not consume every upload slot.
+ * Bound both the live work and the extra space for verified retries. */
+enum { MAX_UPLOADS = 16 };
+static struct upload uploads[2 * MAX_UPLOADS];
 static bool staging_enabled;
 
 static int64_t monotonic_ms(void)
@@ -212,7 +216,7 @@ static struct upload *lookup_upload(const char *path)
 {
     for (size_t i = 0; i < sizeof(uploads) / sizeof(*uploads); ++i) {
         struct upload *u = &uploads[i];
-        if (path ? (u->path && !strcmp(u->path, path)) : !u->path) return u;
+        if (u->path && !strcmp(u->path, path)) return u;
     }
     return NULL;
 }
@@ -220,18 +224,27 @@ static struct upload *lookup_upload(const char *path)
 static int check_upload(struct upload *u)
 {
     struct stat st;
-    if (fstatat(u->stage, u->part, &st, AT_SYMLINK_NOFOLLOW) ||
-        !S_ISREG(st.st_mode) || !matches_fd(&st, u->file)) return ESTALE;
+    if (fstatat(u->stage, u->part, &st, AT_SYMLINK_NOFOLLOW))
+        return errno == ENOENT ? ESTALE : errno;
+    struct stat held;
+    if (fstat(u->file, &held)) return errno;
+    if (!S_ISREG(st.st_mode) || st.st_dev != held.st_dev || st.st_ino != held.st_ino) return ESTALE;
     return 0;
+}
+
+static void release_destination(struct upload *u)
+{
+    if (u->parent >= 0) close(u->parent);
+    if (u->original >= 0) close(u->original);
+    if (u->events >= 0) close(u->events);
+    u->parent = u->original = u->events = -1;
 }
 
 static void release_upload(struct upload *u)
 {
     close(u->file);
     close(u->stage);
-    close(u->parent);
-    if (u->original >= 0) close(u->original);
-    if (u->events >= 0) close(u->events);
+    release_destination(u);
     free(u->target);
     free(u->path);
     u->path = NULL;
@@ -241,6 +254,14 @@ static int cancel_upload(struct upload *u)
 {
     int error = check_upload(u);
     if (!error && unlinkat(u->stage, u->part, 0)) error = errno;
+    if (error && error != ESTALE && error != ENOENT) {
+        /* Only stage and file are needed for an identity-checked retry.
+         * The retained descriptors keep this mount ID from being recycled. */
+        release_destination(u);
+        u->cancelling = true;
+        u->updated = monotonic_ms();
+        return error;
+    }
     release_upload(u);
     return error;
 }
@@ -250,7 +271,7 @@ static void expire_uploads(bool all)
     int64_t now = monotonic_ms();
     for (size_t i = 0; i < sizeof(uploads) / sizeof(*uploads); ++i) {
         struct upload *u = &uploads[i];
-        if (u->path && (all || now - u->updated >= UPLOAD_TIMEOUT * 1000))
+        if (u->path && (all || now - u->updated >= (u->cancelling ? 1 : UPLOAD_TIMEOUT) * 1000))
             cancel_upload(u);
     }
 }
@@ -260,8 +281,20 @@ static int create_upload(const char *path, int dir, const char *name)
     struct stat existing;
     if (lookup_upload(path) || !fstatat(dir, name, &existing, AT_SYMLINK_NOFOLLOW)) return EEXIST;
     if (errno != ENOENT) return errno;
-    struct upload *u = lookup_upload(NULL);
-    if (!u) return ENOSPC;
+    int id = mount_id(dir);
+    if (id < 0) return EIO;
+    struct upload *u = NULL;
+    size_t active = 0, local = 0;
+    for (size_t i = 0; i < sizeof(uploads) / sizeof(*uploads); ++i) {
+        if (!uploads[i].path) {
+            if (!u) u = &uploads[i];
+            continue;
+        }
+        if (!uploads[i].cancelling) ++active;
+        if (uploads[i].mount == id) ++local;
+    }
+    if (!u || active >= MAX_UPLOADS) return ENOSPC;
+    if (local >= MAX_UPLOADS) return EBUSY;
     int parent = fcntl(dir, F_DUPFD_CLOEXEC, 0);
     if (parent < 0) return errno;
     int root = volume_root(parent);
@@ -280,9 +313,11 @@ static int create_upload(const char *path, int dir, const char *name)
         int fd = openat(stage, u->part, O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
         if (fd >= 0) {
             u->path = key;
+            u->cancelling = false;
             u->target = NULL;
             u->original = u->events = -1;
             u->parent = parent;
+            u->mount = id;
             u->stage = stage;
             u->file = fd;
             u->updated = monotonic_ms();

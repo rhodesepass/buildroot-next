@@ -473,6 +473,10 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     bool staged = upload_path(path);
     if (staged) expire_uploads(false);
     struct upload *upload = staged ? lookup_upload(path) : NULL;
+    if (upload && upload->cancelling && op != FS_CANCEL_UPLOAD && op != FS_REMOVE) {
+        error = ENOENT;
+        goto done;
+    }
     bool file_op = (op >= FS_STAT && op <= FS_TRUNCATE) || op == FS_CREATE_EXCL || op == FS_BIND_UPLOAD;
     bool reading = op == FS_STAT || op == FS_LIST || op == FS_READ;
     if (file_op && !(upload && op == FS_REMOVE)) {
