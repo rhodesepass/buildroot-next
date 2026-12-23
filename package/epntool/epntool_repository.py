@@ -1,4 +1,5 @@
 """Export immutable artifacts and a versioned static ePass repository."""
+import fcntl
 import hashlib
 import io
 import json
@@ -109,11 +110,22 @@ def add_firmware(root, manifest, archive, version):
 
 
 def export(args, images):
-    from epntool_packages import bundle, feed_items
     root = args.output
     if not root or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", args.channel):
         raise ValueError("需要 --output 目录和有效的 --channel")
     root.mkdir(parents=True, exist_ok=True)
+    # manifest.json itself is replaced. Lock the stable directory inode from
+    # the first read through conflict checks and the final atomic publication.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _export_locked(args, images, root)
+    finally:
+        os.close(fd)
+
+
+def _export_locked(args, images, root):
+    from epntool_packages import bundle, feed_items
     path = root / "manifest.json"
     header = dict(schema=SCHEMA, channel=args.channel)
     doc = json.loads(path.read_bytes()) if path.exists() else dict(header, packages=[], firmware=[])

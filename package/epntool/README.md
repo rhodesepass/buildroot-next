@@ -314,6 +314,9 @@ epntool sync-time --mac AA:BB:CC:DD:EE:FF --force
 
 执行 `epntool package list --json` 查看 ROM、NAND、SD 和调试覆盖。独立 SDK 首次解压后运行 `"$SDK/relocate-sdk.sh"`，再载入 `. "$SDK/environment-setup"`。在任意工程目录可执行下列命令，`APP_DIR` 是含 appconfig.json 和可执行入口的成品目录，`FEED` 是应用目录外的独立输出目录。打包会替换该目录的 packages.json。
 
+制包时，工具只在临时副本中将应用 UUID 统一为带连字符的小写格式，包内的 `appconfig.json` 与清单使用相同的值，源目录保持原样。
+向同一仓库目录并发执行 `epntool package repository` 时，工具会等前一次发布完成后再合并清单。若同一版本的兼容范围重叠且内容不同，请提高应用版本或修订号后重新制包。仓库所在文件系统需支持目录 `flock`，手工覆盖清单不受此锁保护。
+
 ```sh
 epntool package pack "$APP_DIR" --feed "$FEED"
 epntool package plan "$APP_ID" --feed "$FEED" --scope app
