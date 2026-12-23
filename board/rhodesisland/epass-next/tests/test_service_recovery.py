@@ -68,6 +68,29 @@ touch "$BASE/once"; exit 1''')
     def call(self, path, *args):
         return subprocess.run(['busybox', 'sh', path, *args], env=self.env, timeout=5).returncode
 
+    def test_repair_mounted_sd_directories(self):
+        self.env['SDMOUNT_LOCKED'] = '1'
+        mount = self.script('sdmount')
+        hook = self.script('sd-hotplug')
+        (self.base / 'dev/mmcblk0p1').touch()
+        mounts = self.base / 'mounts'
+        line = f'{self.base}/dev/mmcblk0p1 {self.base}/sd vfat\n'
+        mounts.write_text(line)
+        (self.base / 'once').touch()
+        for name, command in [('assets', [mount, 'mount']), ('app', [hook])]:
+            target = self.base / 'sd' / name
+            if target.is_dir():
+                target.rmdir()
+            target.write_text('keep')
+            self.assertNotEqual(self.call(mount, 'mount'), 0)
+            self.assertEqual(target.read_text(), 'keep')
+            target.unlink()
+            self.assertEqual(self.call(*command), 0)
+            self.assertTrue(target.is_dir())
+            self.assertEqual(mounts.read_text(), line)
+        self.assertTrue((self.base / 'reloaded').exists())
+        self.assertEqual(self.call(mount, 'mount'), 0)
+
     def test_helpers_rechecked(self):
         (self.base / 'run/epass_app.pid').write_text(f'{os.getpid()}\n')
         svc = self.script('S01app')

@@ -21,6 +21,10 @@ ROM 回退缺少入口或运行目录被真实目录占用时不写初始化标�
 
 ## 应用目录刷新
 
+SD 卡已经挂载但缺少 `app` 或 `assets` 目录时，可执行 `sdmount mount` 补建。
+如果同名普通文件占用了目录名，请先保留文件并改名，再重试。重复收到分区接入
+事件时也会检查目录。补建过程不会卸载卡或覆盖同名文件。
+
 `/rom/usr/bin/epass-packages refresh` 会一起切换组件入口、快速入门入口和应用清单。
 原清单路径 `/run/epass-packages/catalog.json` 仍可读取，指向 `live/catalog.json`。
 请同步更新管理器、启动脚本、无线文件服务和板端 USB 服务。两种文件服务都需
