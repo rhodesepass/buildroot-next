@@ -174,6 +174,19 @@ def validate_app(path, version, elf_hash):
     return app
 
 
+def recovery_digest(images, app):
+    data = (images / "uopbridge/d1s-recovery-spl.bin").read_bytes()
+    if (not 0x400 <= len(data) <= 0x20000 or len(data) % 0x400 or
+            data[4:12] != b"eGON.BT0" or struct.unpack_from("<I", data, 16)[0] != len(data)):
+        raise ValueError("invalid uopbridge recovery SPL header")
+    words = struct.unpack(f"<{len(data) // 4}I", data)
+    if (sum(words) - words[3] + 0x5F0A6C39) & 0xffffffff != words[3]:
+        raise ValueError("invalid uopbridge recovery SPL checksum")
+    if data not in app:
+        raise ValueError("BMC app does not contain the current uopbridge recovery SPL")
+    return hashlib.sha256(data).hexdigest()
+
+
 def prepare_install(args, output):
     source = args.source.resolve()
     identity = source_identity(args)
@@ -200,6 +213,7 @@ def prepare_install(args, output):
             srgnboot[4:12] != b"eGON.BT0" or struct.unpack_from("<I", srgnboot, 16)[0] != len(srgnboot)
             or srgnboot not in app):
         raise ValueError("BMC app does not contain the current srgnboot image")
+    recovery_hash = recovery_digest(images, app)
     touch = (images / "ch32-touch.bin").read_bytes()
     touch_hash = hashlib.sha256(touch).digest()
     if (not touch or touch not in app or touch_hash not in srgnboot):
@@ -234,6 +248,7 @@ def prepare_install(args, output):
                 "ota_target": "bmc", "wire_target": 7, "ota_file": "epass_bmc.bin",
                 "touch_sha256": touch_hash.hex(),
                 "touch_version": struct.unpack_from("<I", touch, len(touch)-8)[0],
+                "recovery_spl_sha256": recovery_hash,
                 "srgnboot_sha256": hashlib.sha256(srgnboot).hexdigest(),
                 "requires_explicit_selection": True, "artifacts": artifacts}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")

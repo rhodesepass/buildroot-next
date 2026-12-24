@@ -20,15 +20,25 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def recovery(tag=1):
+    data = bytearray(1024)
+    data[4:12] = b"eGON.BT0"
+    data[-1] = tag
+    struct.pack_into("<II", data, 12, 0x5F0A6C39, len(data))
+    struct.pack_into("<I", data, 12, sum(struct.unpack("<256I", data)) & 0xffffffff)
+    return data
+
+
 def application(version, elf_hash):
-    data = bytearray(304)
+    data = bytearray(304 + 1024)
+    data[288:1312] = recovery()
     data[:2] = b"\xe9\x01"
     struct.pack_into("<H", data, 12, 5)
-    struct.pack_into("<III", data, 24, 0x3c000020, 256, 0xABCD5432)
+    struct.pack_into("<III", data, 24, 0x3c000020, 256 + 1024, 0xABCD5432)
     struct.pack_into("<32s32s", data, 48, version.encode(), b"epass_bmc")
     data[176:208] = bytes.fromhex(elf_hash)
     data[-1] = 0xef
-    for value in data[32:288]:
+    for value in data[32:1312]:
         data[-1] ^= value
     return data
 
@@ -40,6 +50,9 @@ class ReleaseManifestTests(unittest.TestCase):
         self.images = Path(self.temporary.name)
         self.esp = self.images / "esp"
         self.esp.mkdir()
+        self.recovery = self.images / "uopbridge/d1s-recovery-spl.bin"
+        self.recovery.parent.mkdir()
+        self.recovery.write_bytes(recovery())
         source = release.bmc_source(PACKAGE)
         elf_hash = digest(b"test ELF")
         for name in ("srgnboot.bin", "opensbi.itb", "boot.itb", "rootfs.ubi",
@@ -56,6 +69,7 @@ class ReleaseManifestTests(unittest.TestCase):
         self.manifest = {
             "schema_version": 1, "chip": "esp32c3", "idf_version": "6.0.2",
             "source_lock_sha256": None,
+            "recovery_spl_sha256": digest(recovery()),
             "srgnboot_sha256": digest(b"srgnboot.bin"),
             "sdk_lock_sha256": digest((PACKAGE.parent / "esp-idf/esp-idf.hash").read_bytes()),
             "ota_target": "bmc", "wire_target": 7, "ota_file": "epass_bmc.bin",
@@ -126,6 +140,23 @@ class ReleaseManifestTests(unittest.TestCase):
             stream.write(b"extra")
         with self.assertRaisesRegex(ValueError, "stale ESP artifact"):
             release.generate(self.images, ENABLED)
+
+    def test_stale_recovery_rejected_even_with_changed_manifest(self):
+        self.recovery.write_bytes(recovery(2))
+        for recorded in (recovery(), recovery(2)):
+            self.manifest["recovery_spl_sha256"] = digest(recorded)
+            self.write_manifest()
+            with self.assertRaisesRegex(ValueError, "does not contain"):
+                release.generate(self.images, ENABLED)
+
+    def test_missing_or_incorrect_recovery_digest_rejected(self):
+        self.manifest.pop("recovery_spl_sha256")
+        for field in (None, digest(recovery(2))):
+            if field:
+                self.manifest["recovery_spl_sha256"] = field
+            self.write_manifest()
+            with self.assertRaisesRegex(ValueError, "recovery SPL manifest"):
+                release.generate(self.images, ENABLED)
 
     def test_stale_sdk_lock_rejected(self):
         for key in ("sdk_lock_sha256",):

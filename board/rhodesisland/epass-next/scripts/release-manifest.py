@@ -101,7 +101,10 @@ def generate(images, config, bmc_override=None):
                 raise ValueError(f'stale ESP artifact: {name}')
             result['artifacts'][f'esp/{name}'] = dict(artifact, requires_explicit_selection=True,
                                                     ota_target='bmc' if name == esp['ota_file'] else None)
-        bmc_builder(package).validate_app(images / 'esp/epass_bmc.bin', esp['version'], esp.get('app_elf_sha256'))
+        builder = bmc_builder(package)
+        app = builder.validate_app(images / 'esp/epass_bmc.bin', esp['version'], esp.get('app_elf_sha256'))
+        if esp.get('recovery_spl_sha256') != builder.recovery_digest(images, app):
+            raise ValueError('stale recovery SPL manifest; rebuild epass-bmc-firmware')
         result['esp_firmware'] = esp
         result['optional_ota_targets'].append('bmc')
     for name, key in (('linux_version', 'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE'),):

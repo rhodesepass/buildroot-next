@@ -103,6 +103,10 @@ class BuildTests(unittest.TestCase):
         checksum = sum(struct.unpack("<256I", spl)) & 0xFFFFFFFF
         struct.pack_into("<I", spl, 12, checksum)
         (self.images / "srgnboot.bin").write_bytes(spl)
+        (self.images / "uopbridge").mkdir()
+        spl[-1] = 1
+        struct.pack_into("<I", spl, 12, (checksum + (1 << 24)) & 0xffffffff)
+        (self.images / "uopbridge/d1s-recovery-spl.bin").write_bytes(spl)
         self.write_app(builder.project_version(self.revision))
         self.args = SimpleNamespace(source=self.source, images=self.images, sdk=self.sdk,
                                     sdk_lock=self.sdk_lock, cmake="/private/bin/cmake",
@@ -120,6 +124,7 @@ class BuildTests(unittest.TestCase):
         if embed:
             desc += (self.images / "srgnboot.bin").read_bytes()
             desc += (self.images / "ch32-touch.bin").read_bytes()
+            desc += (self.images / "uopbridge/d1s-recovery-spl.bin").read_bytes()
         (self.work / "epass_bmc.bin").write_bytes(firmware(desc))
 
     def lock_source(self):
@@ -384,6 +389,7 @@ show:
                          {0: "bootloader.bin", 0x8000: "partition-table.bin", 0xF000: "ota_data_initial.bin",
                           0x20000: "epass_bmc.bin"})
         self.assertEqual(layout["write_flash_args"], self.layout["write_flash_args"])
+        self.assertEqual(manifest["recovery_spl_sha256"], sha(self.args.uopbridge_image.read_bytes()))
         self.assertEqual(manifest["srgnboot_sha256"], sha(self.args.srgnboot_image.read_bytes()))
         self.assertNotIn("d1s_spl.bin", layout["flash_files"].values())
 
@@ -452,6 +458,33 @@ built:
             self.assertEqual(run(), "rebuild\n")
             self.assertEqual(run(), "")
             os.utime(file, (12345, 12345))
+
+    def test_recovery_corruption_rejected_before_install(self):
+        original = self.args.uopbridge_image.read_bytes()
+        for data in (b"", original[:-1], original[:-1] + b"X"):
+            self.args.uopbridge_image.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "recovery SPL"):
+                builder.install(self.args)
+            self.assertFalse((self.images / "esp/manifest.json").exists())
+
+    def test_new_recovery_requires_matching_app_before_publish(self):
+        builder.install(self.args)
+        published = self.images / "esp"
+        original = {p.name: p.read_bytes() for p in published.iterdir()}
+        replacement = bytearray(self.args.uopbridge_image.read_bytes())
+        replacement[-1] = 2
+        struct.pack_into("<I", replacement, 12, 0x5F0A6C39)
+        struct.pack_into("<I", replacement, 12, sum(struct.unpack("<256I", replacement)) & 0xffffffff)
+        self.args.uopbridge_image.write_bytes(replacement)
+        with self.assertRaisesRegex(ValueError, "does not contain.*recovery SPL"):
+            builder.install(self.args)
+        self.assertEqual({p.name: p.read_bytes() for p in published.iterdir()}, original)
+
+        self.write_app(builder.project_version(self.revision))
+        builder.install(self.args)
+        manifest = json.loads((published / "manifest.json").read_text())
+        self.assertEqual(manifest["recovery_spl_sha256"], sha(replacement))
+        self.assertIn(replacement, (published / "epass_bmc.bin").read_bytes())
 
     def test_invalid_spl_rejected(self):
         self.args.srgnboot_image.write_bytes(b"not a sunxi SPL")
