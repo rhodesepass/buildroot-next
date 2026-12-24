@@ -389,6 +389,12 @@ BMC 只读日志。APP 的 Ctrl-C/Ctrl-D 原样发给设备；`Ctrl-a d` 退出�
 此次会话，`Ctrl-a` 再按方向键切换窗格。日志按 APP/BMC 分文件保存。
 断线或显示队列积压会停止，不静默丢弃数据。monitor 当前需要 POSIX 终端。
 
+两窗格就绪后，monitor 先订阅 APP 串口和 BMC 日志，分别暂存订阅初期的通知。
+某一路连续 300 毫秒没有新数据时，工具向该路请求历史，从回放开始显示和写入
+日志，避免把早到的开头显示两遍。若暂存已达 4096 字节，或两路订阅就绪后
+2 秒内该路仍在持续输出，工具直接显示已接收的数据并继续实时接收，不再回放
+该路更早的历史。回放请求失败时本次监视停止。已被设备缓冲区覆盖的内容无法恢复。
+
 `epntool sid` 和 `epntool usb sid` 在 Linux USB 管理模式下输出四行。`epass_sid` 为 D1s SID（32 个十六进制字符），`c3_id` 为 C3 BLE MAC（12 个十六进制字符），`touch_chipid` 为 CH32V006 Chip ID（8 个十六进制字符），`touch_uid` 为触控芯片的出厂唯一编号（24 个十六进制字符）。触控标识缺失时对应两行输出 `unavailable`。多设备时可用 `epntool sid --serial SERIAL` 选择设备。
 
 其他 `usb` 命令原样交给 usbaiohost，保留其帮助、选项和退出码。
