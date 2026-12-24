@@ -103,17 +103,28 @@ static int sync_clock(void)
                             &valid, &automatic, &offset, &revision, &epoch);
             fclose(input);
         }
+        int usable = 0, zone = current_offset;
         if (fields == 5 && (valid == 0 || valid == 1) && (automatic == 0 || automatic == 1) &&
             offset >= -720 && offset <= 840) {
             if (valid && revision && epoch >= INT64_C(1577836800) - 840 * 60 &&
                 epoch < INT64_C(4102444800) + 720 * 60) {
                 struct timespec value = {.tv_sec = epoch};
-                if (revision == applied || !clock_settime(CLOCK_REALTIME, &value)) applied = revision;
+                if (revision == applied || !clock_settime(CLOCK_REALTIME, &value)) {
+                    usable = 1;
+                    zone = offset;
+                    applied = revision;
+                }
             }
-            int usable = applied != 0;
-            int zone = valid && revision == applied ? offset : current_offset;
-            if ((current_valid != usable || current_auto != automatic || current_offset != zone) &&
-                !publish_clock(usable, automatic, zone)) {
+        } else {
+            automatic = -1;
+        }
+        if (!usable) applied = 0;
+        if (current_valid != usable || current_auto != automatic || current_offset != zone) {
+            if (publish_clock(usable, automatic, zone)) {
+                /* Never leave a stale success visible if the replacement failed. */
+                unlink(EPASS_TIME_STATE);
+                current_valid = -1;
+            } else {
                 current_valid = usable;
                 current_auto = automatic;
                 current_offset = zone;
