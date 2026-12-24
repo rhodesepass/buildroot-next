@@ -280,7 +280,10 @@ APP 本机执行 `/usr/bin/epnbmc fel`：同步数据，设置
 `/sys/class/power_supply/epass-bmc/reboot_fel`，通过正常 reboot 停止服务和卸载
 文件系统。内核在 restart prepare 阶段发带 boot epoch 的 SPI FEL 请求，
 BMC 在 ACK 已被读取后延迟一秒复位 APP 并提供 FEL SPL；未读取 ACK 则取消。
-主机最后检查 D1s FEL 枚举，不把 USB 命令返回当成 FEL 成功。
+派生、重定向或执行重启程序失败时，`epnbmc` 会撤销请求。重启程序正常返回后，
+如果 30 秒内系统仍在运行，看护进程也会撤销请求。兼容入口 `mstm-fel` 同样执行
+`epnbmc fel`，不再单独写 RTC。两个入口共用互斥锁，已有请求时请等待该次操作结束。
+主机最后检查原端口的 D1s FEL 枚举。
 需要新版 Linux 补丁 0025、BMC 固件和 epnbmc。APP 已损坏或无法正常重启时，
 使用 BLE 或 `--manual-fel`。
 

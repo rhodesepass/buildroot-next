@@ -134,20 +134,36 @@ static int sync_clock(void)
     }
 }
 
+static int child_ok(pid_t child);
+
 static int reboot_fel(void)
 {
+    /* Keep a previous request's watchdog from cancelling a later request. */
+    int lock = open("/run/epass-fel.lock", O_CREAT | O_CLOEXEC | O_WRONLY, 0600);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
+        perror("FEL lock");
+        return 1;
+    }
     sync();
     if (set_attribute("reboot_fel", "1")) return 1;
     pid_t child = fork();
     if (child < 0) { perror("fork"); set_attribute("reboot_fel", "0"); return 1; }
     if (!child) {
-        setsid();
+        if (setsid() < 0) goto cancel;
         int sink = open("/dev/null", O_RDWR);
-        if (sink < 0) _exit(1);
-        for (int descriptor = 0; descriptor < 3; ++descriptor) dup2(sink, descriptor);
+        if (sink < 0) goto cancel;
+        for (int descriptor = 0; descriptor < 3; ++descriptor)
+            if (dup2(sink, descriptor) < 0) goto cancel;
         if (sink > 2) close(sink);
         sleep(1);
-        execl("/sbin/reboot", "reboot", (char *)NULL);
+        pid_t reboot = fork();
+        if (!reboot) {
+            execl("/sbin/reboot", "reboot", (char *)NULL);
+            _exit(127);
+        }
+        /* A successful BusyBox exit only confirms that init was notified. */
+        if (reboot > 0 && child_ok(reboot)) sleep(30);
+cancel:
         set_attribute("reboot_fel", "0");
         _exit(1);
     }
