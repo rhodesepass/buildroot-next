@@ -799,35 +799,47 @@ int main(int argc, char **argv)
         }
         if (n < ENVELOPE) continue;
         /* A lost SPI ACK must resend the result without repeating a rename or delete. */
+        uint8_t rejected[ENVELOPE + HEADER];
+        uint8_t *reply = output;
         if (cached_length < ENVELOPE || memcmp(input, cached_input, ENVELOPE)) {
             memcpy(output, input, ENVELOPE);
             output_length = ENVELOPE + execute(input + ENVELOPE, n - ENVELOPE, output + ENVELOPE);
             memcpy(cached_input, input, n);
             cached_length = n;
         } else if ((size_t)n != cached_length || memcmp(input, cached_input, n)) {
-            fprintf(stderr, "epnfiles: 同一事务收到不同内容\n");
-            return 1;
+            /* Reject only this request. Keep the original reply for a genuine retry. */
+            reply = rejected;
+            memcpy(reply, input, ENVELOPE);
+            memset(reply + ENVELOPE, 0, HEADER);
+            put32(reply + ENVELOPE, MAGIC);
+            reply[ENVELOPE + 4] = 1;
+            if (n >= ENVELOPE + HEADER) {
+                memcpy(reply + ENVELOPE + 6, input + ENVELOPE + 6, 6);
+                memcpy(reply + ENVELOPE + 16, input + ENVELOPE + 16, 8);
+            }
+            put32(reply + ENVELOPE + 12, EPROTO);
         }
+        size_t reply_length = reply == rejected ? sizeof(rejected) : output_length;
         if (stdio_mode) {
-            put32(prefix, output_length);
-            if (exact_write(1, prefix, 4) || exact_write(1, output, output_length)) return 1;
+            put32(prefix, reply_length);
+            if (exact_write(1, prefix, 4) || exact_write(1, reply, reply_length)) return 1;
         } else {
-            ssize_t written = write(channel, output, output_length);
-            if (written < 0 && errno == EMSGSIZE && output_length > 1948 + ENVELOPE) {
+            ssize_t written = write(channel, reply, reply_length);
+            if (written < 0 && errno == EMSGSIZE && reply_length > 1948 + ENVELOPE) {
                 put32(output + ENVELOPE + 12, EMSGSIZE);
                 put64(output + ENVELOPE + 16, get64(input + ENVELOPE + 16));
                 put32(output + ENVELOPE + 24, 0);
-                output_length = ENVELOPE + HEADER;
-                written = write(channel, output, output_length);
+                reply_length = output_length = ENVELOPE + HEADER;
+                written = write(channel, reply, reply_length);
             }
-            if (written != (ssize_t)output_length) {
+            if (written != (ssize_t)reply_length) {
                 if (written >= 0) errno = EIO;
                 int error = errno;
                 perror("epnfiles reply");
                 close_channel(&channel);
                 wait_after_error(error);
-            } else if (get32(output + ENVELOPE + 12) == 0 &&
-                       output[ENVELOPE + 6] == FS_POWER && output[ENVELOPE + 7] == 0) {
+            } else if (get32(reply + ENVELOPE + 12) == 0 &&
+                       reply[ENVELOPE + 6] == FS_POWER && reply[ENVELOPE + 7] == 0) {
                 /* The SPI controller needs a poll to deliver the completed EFS reply to BLE. */
                 sleep(1);
                 kill(1, SIGUSR2);

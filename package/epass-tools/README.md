@@ -17,3 +17,9 @@
 活动上传最多 16 个。每个挂载点的活动和待清理记录合计最多 16 条，全局共 32 条。单个挂载点积压时，其他挂载点仍可新建上传。达到单挂载点限制时可能返回 `EBUSY`，全局容量用完时返回 `ENOSPC`。解除文件占用后，下一次周期检查会重试清理。
 
 从 Buildroot 根目录运行 `python3 package/epass-tools/tests/test_epnfiles_guard.py -v`，核对取消、迟到写入、同名文件替换和不同挂载点的容量限制。
+
+## 文件事务重试
+
+重发最近一笔事务时须保持外层代次、序号和请求内容一致。服务会回放原回执。同一事务携带不同内容时返回 `EPROTO`，保留原回执并继续处理新事务。重用 EFS1 内层序号不会阻止新事务执行。
+
+从 Buildroot 根目录运行 `python3 package/epass-tools/tests/test_epnfiles_replay.py -v`，验证冲突、重试和下一笔事务。
