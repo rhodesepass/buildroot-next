@@ -5,6 +5,7 @@ if [ -n "$1" ] && [ ! -e /tmp/qc-auto.done ]; then
     kill -TERM "-$1" 2>/dev/null
 fi
 killall input-test tinyplay modetest 2>/dev/null
+panel_error=
 if grep -qw epass_qc_ui=1 /proc/cmdline; then
     n=0
     while ! grep -qx 'PAGE exit' /tmp/qc-page 2>/dev/null && [ "$n" -lt 60 ]; do
@@ -13,7 +14,8 @@ if grep -qw epass_qc_ui=1 /proc/cmdline; then
     done
     if ! grep -qx 'PAGE exit' /tmp/qc-page 2>/dev/null; then
         killall qc-panel 2>/dev/null
-        echo 'PANEL stopped without final screen'
+        panel_error='PANEL timeout: stopped without final screen'
+        echo "$panel_error"
     fi
 fi
 setsid /bin/sh /qc-park > /tmp/qc-park.log 2>&1 &
@@ -25,10 +27,12 @@ while kill -0 "$park_pid" 2>/dev/null && [ "$n" -lt 50 ]; do
 done
 if kill -0 "$park_pid" 2>/dev/null; then
     kill -TERM "-$park_pid" 2>/dev/null
-    echo 'PARK timeout' >> /tmp/qc-park.log
+    echo 'timeout' >> /tmp/qc-park.log
 fi
 wait "$park_pid"
-echo "$?" > /tmp/qc-exit-done.tmp
+status=$?
+[ -z "$panel_error" ] || echo "$panel_error" >> /tmp/qc-park.log
+echo "$status" > /tmp/qc-exit-done.tmp
 mv /tmp/qc-exit-done.tmp /tmp/qc-exit-done
 
 # Give the host up to 1.5s to poll PAGE exit & PARK receipts over CDC ACM.

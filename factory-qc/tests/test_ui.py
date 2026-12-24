@@ -78,6 +78,13 @@ class UiColorAndProgressTests(unittest.TestCase):
                 rc = qc.main()
             return rc, stream.getvalue()
 
+    def test_successful_stops_are_not_red_and_prefixes_are_not_success(self):
+        for good in ("OK", "PASS", "OK note=available"):
+            _, output = self._run_exit_with_stream(
+                ["PAGE exit", "PARK C3 " + good, "PARK CH32 PASSING"], TtyStringIO())
+            self.assertIn("C3 退出回执：" + good, output.splitlines())
+            self.assertIn("\033[1;31mCH32 退出回执：PASSING", output)
+
     def test_qc_main_colors_only_failures_on_tty(self):
         lines = [
             "PAGE exit",

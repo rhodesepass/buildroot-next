@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import pty
+import subprocess
 import sys
 import tempfile
 import threading
@@ -62,6 +63,44 @@ class ExitReportTest(unittest.TestCase):
         rc, result = self.report(lines, {"completed": False})
         self.assertEqual((rc, result["verdict"]), (0, "PASS"))
         self.assertEqual(result["park"], {"C3": "PASS nonce=ab", "CH32": "FAIL timeout"})
+
+    def test_exit_retains_new_and_legacy_timeouts_and_panel_diagnostics(self):
+        for timeout in ("PARK timeout", "PARK PARK timeout"):
+            rc, report = self.report(["PAGE exit", "PARK C3 OK", timeout, "PARK STATUS 143",
+                                      "PARK PANEL timeout: stopped without final screen"])
+            self.assertEqual(rc, 2)
+            self.assertEqual(report["park"]["C3"], "OK")
+            self.assertIn("timeout", report["park"]["CH32"])
+            self.assertEqual(report["park_status"], 143)
+            self.assertIn("timeout", report["park_details"])
+            self.assertIn("PANEL timeout: stopped without final screen", report["park_details"])
+
+    def test_exit_does_not_restore_success_from_unverified_installed_receipt(self):
+        old = {"completed": True, "verdict": "PASS",
+               "results": {"installed": {"status": "PASS", "detail": "old reference"}}}
+        rc, report = self.report(["PAGE exit"], old)
+        self.assertEqual(rc, 2)
+        self.assertEqual(report["results"]["installed"]["status"], "SKIP")
+
+    def test_ui_status_transports_real_park_format_and_exit_status(self):
+        scripts = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            report = (scripts / "qc-park").read_text().split("park_c3 >/tmp/", 1)[0]
+            receipt = subprocess.check_output(["sh", "-c", report + "report C3 0"], text=True)
+            self.assertEqual(receipt, "C3 OK\n")
+            (work / "qc-park.log").write_text(receipt + "timeout\nPANEL timeout: stopped without final screen\n")
+            (work / "qc-exit-done").write_text("143\n")
+            script = (scripts / "qc-session").read_text().replace("/tmp/", str(work) + "/")
+            status = subprocess.run(["sh", "-s", "--", "--check", "ui-status"], text=True, input=script,
+                                    capture_output=True, check=True).stdout.splitlines()
+            self.assertIn("PARK STATUS 143", status)
+            self.assertIn("PAGE exit", status)
+            self.assertTrue((work / "qc-exit-acked").is_file())
+            _, result = self.report(status)
+            self.assertEqual(result["park"]["C3"], "OK")
+            self.assertIn("timeout", result["park"]["CH32"])
+            self.assertEqual(result["park_status"], 143)
 
     def test_early_exit_keeps_observed_failure(self):
         rc, result = self.report(["ble\tFAIL\tno advertisements", "PAGE exit"])

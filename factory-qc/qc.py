@@ -585,12 +585,29 @@ def main():
     def record_exit(lines):
         state["exited"] = True
         state["park"] = {}
+        diagnostics = []
+        for line in lines:
+            if not line.startswith("PARK "):
+                continue
+            detail = line.removeprefix("PARK ").removeprefix("PARK ").strip()
+            if re.fullmatch(r"STATUS [0-9]+", detail):
+                state["park_status"] = int(detail.split()[1])
+            elif detail and not detail.startswith(("C3 ", "CH32 ")):
+                diagnostics.append(detail)
+        if state.get("park_status"):
+            diagnostics.append(f"停测进程退出码 {state['park_status']}")
+        if diagnostics:
+            state["park_details"] = diagnostics
+            print(red("停测诊断：" + "；".join(diagnostics)), flush=True)
         for chip in ("C3", "CH32"):
             tag = f"PARK {chip} "
             receipt = next((line[len(tag):] for line in lines if line.startswith(tag)), "")
+            if not receipt and "timeout" in diagnostics:
+                receipt = "UNKNOWN timeout 停测超时"
             state["park"][chip] = receipt or "UNKNOWN 缺少板端静默回执"
             line = f"{chip} 退出回执：{state['park'][chip]}"
-            print(line if state["park"][chip].startswith("PASS") else red(line), flush=True)
+            ok = receipt.partition(" ")[0] in ("OK", "PASS")
+            print(line if ok else red(line), flush=True)
         save()
 
     print(f"工位 {port.name}，板号 {sid}\n报告 {report}", flush=True)
