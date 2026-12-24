@@ -49,7 +49,7 @@ JSON 中 `results.ble` 保留扫描判定，`results.xtal_ppm` 独立记录测�
 
 工位用 D1s 片内 SRAM 程序控制 C3 的 EN、BOOT 和 UART3，从 ESP32-C3 下载 ROM 将测试程序载入 IRAM/DRAM。C3 用随机数确认这次 UART 会话，读取 BQ25601 的型号和实时状态、采集电池 ADC；Linux 启动后通过 SPI0 单独发出 12 字节随机挑战。充电器不重配，避开读清故障寄存器。电压使用芯片出厂校准值，报告不推算电池百分比。
 
-srgnboot 从 FEL 初始化 DDR，并用 SWIO 将诊断程序加载到 CH32V006 的 8 KiB SRAM。先识别芯片、逐字回读、从 RAM 恢复执行，再通过 I²C 0x2a 核对临时程序的 QCR 标志。Linux 使用这份程序产生的真实输入快照。D1s 的 OpenSBI、内核、设备树、initramfs、片源及字体都由工位提供。六个 NAND 分区在 QC 设备树中标为只读，SD 直接读块，不挂载文件系统。报告存于电脑。
+srgnboot 从 FEL 初始化 DDR，并用 SWIO 将诊断程序加载到 CH32V006 的 8 KiB SRAM。先识别芯片、逐字回读、从 RAM 恢复执行，再通过 I²C 0x2a 核对临时程序的 QCR 标志。Linux 使用这份程序产生的真实输入快照。D1s 的 OpenSBI、内核、设备树、initramfs、片源及字体都由工位提供。QC 设备树将 boot0、opensbi、boot、rootfs 和 data 五个 NAND 分区都标为只读，SD 直接读块，不挂载文件系统。报告存于电脑。
 
 测试会复位和接管处理器，覆盖 RAM，改变屏幕、GPIO 和运行时状态。三个芯片完全掉电后临时程序消失；有电池时需同时断开电池和 USB 才是完全掉电。QC 不刷写 D1s NAND、C3 Flash/NVS/eFuse 或 CH32 Flash/选项字节。量产夹具若要求从通电起就禁止执行原有软件，还需在上电前控制启动绑带与复位；单凭电脑发现 FEL 无法推断上电前后已有固件做过什么。
 
