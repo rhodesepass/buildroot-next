@@ -1,0 +1,305 @@
+Subject: [PATCH] iommu: reject stale sunxi mappings and quarantine incomplete DMA unmaps
+
+diff --git a/drivers/iommu/dma-iommu.c b/drivers/iommu/dma-iommu.c
+index 795a0d6..5221363 100644
+--- a/drivers/iommu/dma-iommu.c
++++ b/drivers/iommu/dma-iommu.c
+@@ -836,7 +836,13 @@ static void __iommu_dma_unmap(struct device *dev, dma_addr_t dma_addr,
+ 	iotlb_gather.queued = READ_ONCE(cookie->fq_domain);
+
+ 	unmapped = iommu_unmap_fast(domain, dma_addr, size, &iotlb_gather);
+-	WARN_ON(unmapped != size);
++	/* A short strict unmap may leave a cached translation. Keep the
++	 * allocation reserved instead of recycling it for an unrelated buffer.
++	 */
++	if (WARN_ON(unmapped != size) && !iotlb_gather.queued) {
++		iommu_iotlb_sync(domain, &iotlb_gather);
++		return;
++	}
+
+ 	if (!iotlb_gather.queued)
+ 		iommu_iotlb_sync(domain, &iotlb_gather);
+diff --git a/drivers/iommu/sunxi-iommu.c b/drivers/iommu/sunxi-iommu.c
+index f713a49..9e6a829 100644
+--- a/drivers/iommu/sunxi-iommu.c
++++ b/drivers/iommu/sunxi-iommu.c
+@@ -279,7 +279,7 @@ static int sunxi_ptw_cache_invalid_addr(struct sunxi_iommu_dev *iommu,
+ /* ================================================================== */
+ /* Unified zap-TLB (called after map / before unmap completes)         */
+ /* ================================================================== */
+-static void sunxi_zap_tlb(struct sunxi_iommu_dev *iommu,
++static int sunxi_zap_tlb(struct sunxi_iommu_dev *iommu,
+ 			  unsigned long iova, size_t size)
+ {
+ 	const struct sunxi_iommu_quirks *q = iommu->quirks;
+@@ -287,13 +287,14 @@ static void sunxi_zap_tlb(struct sunxi_iommu_dev *iommu,
+ 	unsigned int pad = q->tlb_ivld_range && !q->ptw_ivld_range &&
+ 			   !effective_fix ? 2 * SPD_SIZE : SPD_SIZE;
+ 	unsigned long flags;
++	int ret = 0;
+
+ 	/* The prefetch guard can exceed the 32-bit invalidation registers. */
+ 	if ((u64)iova + size + pad > U32_MAX) {
+ 		spin_lock_irqsave(&iommu->iommu_lock, flags);
+-		sunxi_tlb_flush(iommu);
++		ret |= sunxi_tlb_flush(iommu);
+ 		spin_unlock_irqrestore(&iommu->iommu_lock, flags);
+-		return;
++		return ret;
+ 	}
+
+ 	/* --- TLB invalidation --- */
+@@ -306,43 +307,44 @@ static void sunxi_zap_tlb(struct sunxi_iommu_dev *iommu,
+ 		 * the middle of the buffer then reads through the previous
+ 		 * translation and the image comes out banded.
+ 		 */
+-		sunxi_tlb_invalid_range(iommu, iova,
++		ret |= sunxi_tlb_invalid_range(iommu, iova,
+ 					iova + size + 8 * SPAGE_SIZE);
+ 	} else {
+-		sunxi_tlb_invalid_addr(iommu, iova, (u32)IOMMU_PT_MASK);
+-		sunxi_tlb_invalid_addr(iommu, iova + SPAGE_SIZE,
++		ret |= sunxi_tlb_invalid_addr(iommu, iova, (u32)IOMMU_PT_MASK);
++		ret |= sunxi_tlb_invalid_addr(iommu, iova + SPAGE_SIZE,
+ 				       (u32)IOMMU_PT_MASK);
+-		sunxi_tlb_invalid_addr(iommu, iova + size,
++		ret |= sunxi_tlb_invalid_addr(iommu, iova + size,
+ 				       (u32)IOMMU_PT_MASK);
+-		sunxi_tlb_invalid_addr(iommu, iova + size + SPAGE_SIZE,
++		ret |= sunxi_tlb_invalid_addr(iommu, iova + size + SPAGE_SIZE,
+ 				       (u32)IOMMU_PT_MASK);
+ 	}
+
+ 	/* --- PTW cache invalidation --- */
+ 	if (q->ptw_ivld_range) {
+ 		/* V4: range-based PTW -- again, the whole range. */
+-		sunxi_ptw_cache_invalid_range(iommu, iova,
++		ret |= sunxi_ptw_cache_invalid_range(iommu, iova,
+ 					      iova + size + SPD_SIZE);
+ 	} else if (!q->tlb_ivld_range) {
+ 		/* V1 / V2: always 4 PTW invalidations */
+-		sunxi_ptw_cache_invalid_addr(iommu, iova);
+-		sunxi_ptw_cache_invalid_addr(iommu, iova + SPD_SIZE);
+-		sunxi_ptw_cache_invalid_addr(iommu, iova + size);
+-		sunxi_ptw_cache_invalid_addr(iommu, iova + size + SPD_SIZE);
++		ret |= sunxi_ptw_cache_invalid_addr(iommu, iova);
++		ret |= sunxi_ptw_cache_invalid_addr(iommu, iova + SPD_SIZE);
++		ret |= sunxi_ptw_cache_invalid_addr(iommu, iova + size);
++		ret |= sunxi_ptw_cache_invalid_addr(iommu, iova + size + SPD_SIZE);
+ 	} else {
+ 		/* V3: 2 basic PTW invalidations + workaround for old HW */
+-		sunxi_ptw_cache_invalid_addr(iommu, iova);
+-		sunxi_ptw_cache_invalid_addr(iommu, iova + size);
++		ret |= sunxi_ptw_cache_invalid_addr(iommu, iova);
++		ret |= sunxi_ptw_cache_invalid_addr(iommu, iova + size);
+
+ 		if (!effective_fix) {
+-			sunxi_ptw_cache_invalid_addr(iommu,
++			ret |= sunxi_ptw_cache_invalid_addr(iommu,
+ 						     iova + SPD_SIZE);
+-			sunxi_ptw_cache_invalid_addr(iommu,
++			ret |= sunxi_ptw_cache_invalid_addr(iommu,
+ 						     iova + size + SPD_SIZE);
+-			sunxi_ptw_cache_invalid_addr(iommu,
++			ret |= sunxi_ptw_cache_invalid_addr(iommu,
+ 						     iova + size + 2 * SPD_SIZE);
+ 		}
+ 	}
++	return ret ? -ETIMEDOUT : 0;
+ }
+
+ /* ================================================================== */
+@@ -501,6 +503,60 @@ EXPORT_SYMBOL(sunxi_enable_device_iommu);
+ /* ================================================================== */
+ /* IOMMU map / unmap                                                   */
+ /* ================================================================== */
++/* Synchronous invalidation is required here. The generic iotlb_sync
++ * callback has no error return, so deferring this would hide a timeout.
++ * Also used to roll back all installed PTEs after a failed map.
++ */
++static size_t sunxi_clear_pages(struct sunxi_iommu_domain *sunxi_domain,
++				unsigned long iova, size_t size)
++{
++	struct sunxi_iommu_dev *iommu = global_iommu_dev;
++	const struct sunxi_iommu_quirks *q = iommu->quirks;
++	size_t unmapped = 0;
++	int err = 0;
++
++	while (unmapped < size) {
++		unsigned long addr = iova + unmapped;
++		u32 *dent = iopde_offset(sunxi_domain->pgtable, addr);
++		size_t entries, i;
++		u32 *pent;
++
++		if (!IS_VALID(*dent))
++			break;
++		pent = iopte_offset(dent, addr);
++		entries = min((size - unmapped) >> IOMMU_PT_SHIFT,
++			      NUM_ENTRIES_PTE - IOPTE_INDEX(addr));
++		for (i = 0; i < entries && (pent[i] & SUNXI_PTE_PAGE_VALID); i++)
++			;
++		if (!i)
++			break;
++
++		/*
++		 * Other mappings (and the hardware walker) can still use this
++		 * L2 table. Keep the table attached until domain teardown.
++		 */
++		memset(pent, 0, i * sizeof(*pent));
++		dma_sync_single_for_device(dma_dev, virt_to_phys(pent),
++					   i * sizeof(*pent), DMA_TO_DEVICE);
++		unmapped += i << IOMMU_PT_SHIFT;
++
++		if (!q->tlb_ivld_range) {
++			unsigned long page;
++			size_t n;
++
++			for (n = 0, page = addr; n < i; n++, page += SPAGE_SIZE)
++				err |= sunxi_tlb_invalid_addr(iommu, page, (u32)IOMMU_PT_MASK);
++		}
++		if (!q->ptw_ivld_range)
++			err |= sunxi_ptw_cache_invalid_addr(iommu, addr);
++		if (i < entries)
++			break;
++	}
++	if (unmapped)
++		err |= sunxi_zap_tlb(iommu, iova, unmapped);
++	return err ? 0 : unmapped;
++}
++
+ static int sunxi_iommu_map(struct iommu_domain *domain, unsigned long iova,
+ 			   phys_addr_t paddr, size_t pgsize, size_t pgcount,
+ 			   int prot, gfp_t gfp, size_t *mapped)
+@@ -514,6 +570,8 @@ static int sunxi_iommu_map(struct iommu_domain *domain, unsigned long iova,
+ 	int flush_count = 0;
+
+ 	(void)gfp;
++	if (mapped)
++		*mapped = 0;
+ 	WARN_ON(!sunxi_domain->pgtable);
+ 	iova_start = iova & IOMMU_PT_MASK;
+ 	paddr_start = paddr & IOMMU_PT_MASK;
+@@ -596,8 +654,12 @@ static int sunxi_iommu_map(struct iommu_domain *domain, unsigned long iova,
+ 		flush_count << 2, DMA_TO_DEVICE);
+
+ out:
+-	if (tlb_init_flag && !(prot & BIT(16)))
+-		sunxi_zap_tlb(global_iommu_dev, iova, size);
++	if (tlb_init_flag && !(prot & BIT(16)) &&
++	    sunxi_zap_tlb(global_iommu_dev, iova, size)) {
++		sunxi_clear_pages(sunxi_domain, iova, size);
++		mutex_unlock(&sunxi_domain->dt_lock);
++		return -ETIMEDOUT;
++	}
+ 	mutex_unlock(&sunxi_domain->dt_lock);
+
+ 	if (mapped)
+@@ -612,70 +674,15 @@ static size_t sunxi_iommu_unmap(struct iommu_domain *domain, unsigned long iova,
+ {
+ 	struct sunxi_iommu_domain *sunxi_domain =
+ 		container_of(domain, struct sunxi_iommu_domain, domain);
+-	struct sunxi_iommu_dev *iommu = global_iommu_dev;
+-	const struct sunxi_iommu_quirks *q = iommu->quirks;
+-	size_t size = pgsize * pgcount, unmapped = 0;
++	size_t unmapped;
+
+ 	mutex_lock(&sunxi_domain->dt_lock);
+-	while (unmapped < size) {
+-		unsigned long addr = iova + unmapped;
+-		u32 *dent = iopde_offset(sunxi_domain->pgtable, addr);
+-		size_t entries, i;
+-		u32 *pent;
+-
+-		if (!IS_VALID(*dent))
+-			break;
+-		pent = iopte_offset(dent, addr);
+-		entries = min((size - unmapped) >> IOMMU_PT_SHIFT,
+-			      NUM_ENTRIES_PTE - IOPTE_INDEX(addr));
+-		for (i = 0; i < entries && (pent[i] & SUNXI_PTE_PAGE_VALID); i++)
+-			;
+-		if (!i)
+-			break;
+-
+-		/*
+-		 * Other mappings (and the hardware walker) can still use this
+-		 * L2 table. Keep the table attached until domain teardown.
+-		 */
+-		memset(pent, 0, i * sizeof(*pent));
+-		dma_sync_single_for_device(dma_dev, virt_to_phys(pent),
+-					   i * sizeof(*pent), DMA_TO_DEVICE);
+-		unmapped += i << IOMMU_PT_SHIFT;
+-
+-		if (!q->tlb_ivld_range) {
+-			unsigned long page;
+-			size_t n;
+-
+-			for (n = 0, page = addr; n < i; n++, page += SPAGE_SIZE)
+-				sunxi_tlb_invalid_addr(iommu, page, (u32)IOMMU_PT_MASK);
+-		}
+-		if (!q->ptw_ivld_range)
+-			sunxi_ptw_cache_invalid_addr(iommu, addr);
+-		if (i < entries)
+-			break;
+-	}
+-	if (unmapped)
+-		iommu_iotlb_gather_add_range(gather, iova, unmapped);
++	unmapped = sunxi_clear_pages(sunxi_domain, iova, pgsize * pgcount);
+ 	mutex_unlock(&sunxi_domain->dt_lock);
+
+ 	return unmapped;
+ }
+
+-/* ================================================================== */
+-/* IOTLB sync                                                          */
+-/* ================================================================== */
+-static void sunxi_iommu_iotlb_sync(struct iommu_domain *domain,
+-				    struct iommu_iotlb_gather *gather)
+-{
+-	struct sunxi_iommu_domain *sunxi_domain =
+-		container_of(domain, struct sunxi_iommu_domain, domain);
+-
+-	mutex_lock(&sunxi_domain->dt_lock);
+-	sunxi_zap_tlb(global_iommu_dev, gather->start,
+-		      gather->end - gather->start + 1);
+-	mutex_unlock(&sunxi_domain->dt_lock);
+-}
+-
+ /* ================================================================== */
+ /* IOVA-to-phys                                                        */
+ /* ================================================================== */
+@@ -1567,7 +1574,6 @@ static const struct iommu_ops sunxi_iommu_ops = {
+ 		.attach_dev	= sunxi_iommu_attach_dev,
+ 		.map_pages	= sunxi_iommu_map,
+ 		.unmap_pages	= sunxi_iommu_unmap,
+-		.iotlb_sync	= sunxi_iommu_iotlb_sync,
+ 		.iova_to_phys	= sunxi_iommu_iova_to_phys,
+ 		.free		= sunxi_iommu_domain_free,
+ 	},
+diff --git a/drivers/iommu/sunxi-iommu.h b/drivers/iommu/sunxi-iommu.h
+index 219cfbc..a108696 100644
+--- a/drivers/iommu/sunxi-iommu.h
++++ b/drivers/iommu/sunxi-iommu.h
+@@ -190,17 +190,12 @@
+ /* ------------------------------------------------------------------ */
+ /* Busy-wait helper                                                     */
+ /* ------------------------------------------------------------------ */
+-#define sunxi_wait_when(COND, MS) ({				\
+-	unsigned long timeout__ = jiffies + msecs_to_jiffies(MS) + 1; \
+-	int ret__ = 0;						\
+-	while ((COND)) {					\
+-		if (time_after(jiffies, timeout__)) {		\
+-			ret__ = (!COND) ? 0 : -ETIMEDOUT;	\
+-			break;					\
+-		}						\
+-		udelay(1);					\
+-	}							\
+-	ret__;							\
++/* These polls run with interrupts disabled, including on single-core D1. */
++#define sunxi_busy(cond) (!!(cond))
++#define sunxi_wait_when(COND, MS) ({					\
++	bool busy__;							\
++	read_poll_timeout_atomic(sunxi_busy, busy__, !busy__, 1, (MS) * 1000,	\
++				 false, (COND));				\
+ })
+
+ /* ------------------------------------------------------------------ */
