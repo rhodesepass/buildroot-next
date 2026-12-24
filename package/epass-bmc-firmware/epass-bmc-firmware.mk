@@ -37,3 +37,11 @@ define EPASS_BMC_FIRMWARE_INSTALL_IMAGES_CMDS
 endef
 
 $(eval $(generic-package))
+
+# A build-order dependency alone does not invalidate a previously embedded SPL.
+# srgnboot and uopbridge are defined later in the package include order.
+ifeq ($(BR2_PACKAGE_EPASS_BMC_FIRMWARE),y)
+.SECONDEXPANSION:
+$(EPASS_BMC_FIRMWARE_TARGET_BUILD): $$(UOPBRIDGE_TARGET_INSTALL_IMAGES) \
+	$$(SRGNBOOT_TARGET_INSTALL_IMAGES) $$(CH32_TOUCH_FIRMWARE_TARGET_INSTALL_IMAGES)
+endif

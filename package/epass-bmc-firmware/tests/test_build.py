@@ -427,6 +427,32 @@ show:
                 with self.assertRaises(ValueError):
                     builder.install(self.args)
 
+    def test_recovery_rebuild_invalidates_bmc(self):
+        makefile = self.root / "Makefile"
+        makefile.write_text(f"""BR2_PACKAGE_EPASS_BMC_FIRMWARE = y
+EPASS_BMC_FIRMWARE_TARGET_BUILD = built
+include {PACKAGE}/epass-bmc-firmware.mk
+UOPBRIDGE_TARGET_INSTALL_IMAGES = recovery
+SRGNBOOT_TARGET_INSTALL_IMAGES = normal
+CH32_TOUCH_FIRMWARE_TARGET_INSTALL_IMAGES = touch
+built:
+	@echo rebuild
+	@touch built
+""")
+        files = [self.root / name for name in ("recovery", "normal", "touch", "built")]
+        for file in files:
+            file.touch()
+            os.utime(file, (12345, 12345))
+        def run():
+            return subprocess.check_output(["make", "-s", "-j2", "built"], cwd=self.root, text=True)
+        self.assertEqual(run(), "")
+        for file in files[:-1]:
+            os.utime(self.root / "built", (12345, 12345))
+            os.utime(file, (12346, 12346))
+            self.assertEqual(run(), "rebuild\n")
+            self.assertEqual(run(), "")
+            os.utime(file, (12345, 12345))
+
     def test_invalid_spl_rejected(self):
         self.args.srgnboot_image.write_bytes(b"not a sunxi SPL")
         with self.assertRaises(ValueError):

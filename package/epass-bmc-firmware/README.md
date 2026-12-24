@@ -17,13 +17,15 @@ Python 依赖，全部进入 Buildroot 下载缓存。运行环境位于
 支持 Linux x86_64 构建主机。BMC 应用从独立的 `srgnboot` 包嵌入正常启动
 首级 `output/images/srgnboot.bin`，另将同目录 `ch32-touch.bin` 作为 SPI0 维护数据。发布时会校验其内容与本次构建一致。
 修改首级后，在 Buildroot 根目录依次运行 `make srgnboot-rebuild` 和
-`make epass-bmc-firmware-rebuild`。
+`make epass-bmc-firmware`。若触控固件也有改动，先运行
+`make ch32-touch-firmware-rebuild`，再按上述顺序更新首级和 BMC，让首级中的触控摘要与新固件一致。
 
 BMC 固件包依赖 `uopbridge`，并嵌入其生成的
 `output/images/uopbridge/d1s-recovery-spl.bin`。桥源码由 [uopbridge 配方](../uopbridge/uopbridge.mk) 锁定，
 救援首级内嵌的 `bridge-srgncity.bin` 同时安装在这个输出目录，供主机从 FEL 加载。
 修改桥接或救援源码后，先执行 `make uopbridge-rebuild`，再执行
-`make epass-bmc-firmware-rebuild`。
+`make epass-bmc-firmware`。恢复桥、正常首级或触控固件重新安装后，
+下一次构建 BMC 会重新嵌入镜像。
 
 ## 源码与维护
 
