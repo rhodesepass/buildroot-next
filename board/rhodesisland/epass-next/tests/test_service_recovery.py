@@ -88,7 +88,7 @@ touch "$BASE/once"; exit 1''')
             self.assertEqual(self.call(*command), 0)
             self.assertTrue(target.is_dir())
             self.assertEqual(mounts.read_text(), line)
-        self.assertTrue((self.base / 'reloaded').exists())
+        eventually((self.base / 'reloaded').exists)
         self.assertEqual(self.call(mount, 'mount'), 0)
 
     def test_helpers_rechecked(self):

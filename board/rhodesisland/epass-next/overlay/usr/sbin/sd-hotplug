@@ -21,9 +21,52 @@ log() {
     echo "sd-hotplug: $*" > /dev/kmsg
 }
 
-# app 未运行时 unix socket 连接立刻失败, 只记日志
+mount_generation() {
+    # mountinfo 的编号在换卡后可能复用。缺少代次时宁可再通知一次。
+    id=$(awk '$5 == "/sd" { print $1; exit }' /proc/self/mountinfo)
+    [ -n "$id" ] && read -r seq < /sys/block/mmcblk0/diskseq &&
+        [ -n "$seq" ] && echo "$seq:$id"
+}
+
+# mdev 同步执行钩子，不能等主界面 IPC 就绪。冷扫和热插拔可能重复上报，
+# 只合并同一次挂载已成功的通知，失败后下一次 add 仍能重试。
 notify() {
-    epassctl app reload_list 2> /dev/null || log "app reload failed"
+    (
+        # 手工从 USB 命令行重放事件时，后台任务也不能占着 FunctionFS 端点。
+        for path in /proc/self/fd/*; do
+            fd=${path##*/}
+            case "$fd" in 0|1|2|''|*[!0-9]*) continue ;; esac
+            eval "exec $fd>&-"
+        done
+        # 最多一个任务在刷新、一个在排队。拿锁后再读实际挂载，避免重放旧状态。
+        exec 8>/var/run/sd-reload-queue.lock || exit 1
+        flock -n 8 || exit 0
+        exec 9>/var/run/sd-reload.lock || exit 1
+        flock -x 9 || exit 1
+        exec 8>&-
+        done_file=/var/run/sd-reload.done
+        current=$(mount_generation)
+        if [ -n "$current" ] && [ -f "$done_file" ] &&
+           [ "$(cat "$done_file")" = "$current" ]; then
+            exit 0
+        fi
+        rm -f "$done_file"
+        for delay in 0 1 2 3 4 5; do
+            if [ "$delay" -gt 0 ]; then
+                sleep "$delay"
+                [ "$(mount_generation)" = "$current" ] || exit 0
+            fi
+            if epassctl app reload_list 9>&-; then
+                [ -z "$current" ] || echo "$current" > "$done_file"
+                exit 0
+            fi
+            # 首次快照可能已生成，主界面还未监听。先为下次扫描发布新目录。
+            if [ "$delay" -eq 0 ]; then
+                /rom/usr/bin/epass-packages refresh 9>&- || log "catalog refresh failed"
+            fi
+        done
+        log "app reload deferred until next launch"
+    ) </dev/null >/dev/null 2>&1 &
 }
 
 warn() {
@@ -37,9 +80,7 @@ case "$ACTION:$MDEV" in
         [ -d /sys/block/mmcblk0/mmcblk0p1 ] || warn
         ;;
     add:mmcblk0p1)
-        # 只有挂载和目录都已就绪时，才跳过 S10mdev 的重复冷扫。
-        grep -q '^/dev/mmcblk0p1 /sd ' /proc/mounts &&
-            [ -d /sd/app ] && [ -d /sd/assets ] && exit 0
+        # sdmount 会复用已有挂载并补建缺失的目录，不能在重试通知前直接退出。
         if /usr/sbin/sdmount mount; then
             notify
         else
