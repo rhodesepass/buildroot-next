@@ -132,7 +132,8 @@ supervise() {
         ret=$?
         rm -f "$QUICK_START_ACTIVE"
         log "quick_start finished (exit $ret)"
-        touch "$QUICK_START_DONE"
+        # Only the final confirmation in quick_start can mark the guide complete.
+        [ -f "$QUICK_START_DONE" ] || log "guide incomplete, will retry next boot"
     fi
 
     while true; do
