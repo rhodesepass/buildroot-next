@@ -403,36 +403,66 @@ static int material_capacity(uint8_t *out, size_t *length)
     return 0;
 }
 
+/* The low word is the visible ordinal. A marked high word binds it to the
+ * same mounted directory and the same ordered names, even on coarse FAT
+ * timestamps. The cursor is opaque to clients and always fits an int64_t. */
+static uint32_t page_hash(uint32_t hash, const void *data, size_t length)
+{
+    const uint8_t *p = data;
+    while (length--) hash = (hash ^ *p++) * 16777619u;
+    return hash;
+}
+
 static int directory(const struct file_ref *ref, uint64_t offset, uint32_t limit, uint8_t *out,
                      size_t *length, uint64_t *next)
 {
+    *length = 0;
+    *next = offset;
+    uint32_t skip = (uint32_t)offset;
+    if (offset && (offset >> 62 != 1 || !skip)) return ESTALE;
     int fd = open_read(ref, O_DIRECTORY);
     if (fd < 0) return errno;
     DIR *dir = fdopendir(fd);
     if (!dir) { int err = errno; close(fd); return err; }
-    uint64_t index = 0;
-    int error = 0;
-    *length = 0;
-    *next = offset;
+    struct stat before, after;
+    int mount = mount_id(fd);
+    int error = mount < 0 ? EIO : fstat(fd, &before) ? errno : 0;
+    if (error) { closedir(dir); return error; }
+    uint32_t version = page_hash(2166136261u, &mount, sizeof(mount));
+    version = page_hash(version, &before.st_dev, sizeof(before.st_dev));
+    version = page_hash(version, &before.st_ino, sizeof(before.st_ino));
+    uint32_t index = 0, end = skip;
+    bool full = false;
     for (;;) {
         errno = 0;
         struct dirent *entry = readdir(dir);
         if (!entry) { error = errno; break; }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         if (!strcmp(entry->d_name, UPLOAD_DIR) && is_stage_directory(dirfd(dir))) continue;
-        if (index++ < offset) continue;
         size_t n = strlen(entry->d_name);
-        if (n + 2 > limit - *length) {
-            if (!*length) error = EMSGSIZE;
-            break;
-        }
+        version = page_hash(version, entry->d_name, n + 1);
+        if (index == UINT32_MAX) { error = EOVERFLOW; break; }
+        if (++index <= skip || full) continue;
+        if (n + 2 > limit - *length) { full = true; continue; }
         out[*length] = n;
         out[*length + 1] = n >> 8;
         memcpy(out + *length + 2, entry->d_name, n);
         *length += n + 2;
-        *next = index;
+        end = index;
+    }
+    version = 0x40000000u | (version & 0x3fffffffu);
+    if (!error) {
+        if (fstat(fd, &after)) error = errno;
+        else if (before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+                 before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+                 before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+                 before.st_ctim.tv_nsec != after.st_ctim.tv_nsec ||
+                 skip > index || (offset && (uint32_t)(offset >> 32) != version)) error = ESTALE;
+        else if (full && !*length) error = EMSGSIZE;
     }
     closedir(dir);
+    if (error) *length = 0;
+    else if (*length) *next = ((uint64_t)version << 32) | end;
     return error;
 }
 
