@@ -272,6 +272,19 @@ On physical unplug, the R0.5 MUSB UDC can stay configured until the next
 enumeration. Patch 0035 exposes the UDC frame counter as a fallback for
 detecting lost bus activity. Host enumeration still uses FunctionFS.
 
+The optional BLE adapter requires matching BMC, kernel, usb_aio_handler
+and drm_app builds. Select it explicitly on each USB connection. It leases
+the radio from the local BLE host, temporarily stopping phone management
+and StreetPass. The USB service forwards HCI commands, events and ACL data.
+Linux on the PC uses btusb. No classic Bluetooth or audio is provided.
+
+Patch 0063 adds /dev/epass-bmc-hci to the existing SPI driver. Open O_RDWR
+for exclusive access, read or write one H4 packet per call, retry EAGAIN,
+and close to release. The BMC also expires idle sessions after five seconds.
+Read often even when idle. With the USB gadget still in management mode,
+cross-compile tests/hci_probe.c for a direct controller test. It takes over
+BLE, checks native and compatibility responses, then exercises lease expiry.
+
 They come from the F1C board and three of them are inert here for now. The two
 SD ones exit on the first line, because root= is ubi and both test for it, and
 sdwatch's binary has not been ported either; they are in place for the SD boot
