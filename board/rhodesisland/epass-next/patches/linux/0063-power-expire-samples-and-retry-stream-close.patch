@@ -1,0 +1,155 @@
+Subject: [PATCH] power: bound ePass sample lifetime and reconcile stream closure
+
+diff --git a/drivers/power/supply/epass_bmc.c b/drivers/power/supply/epass_bmc.c
+index 187e2e5..f7e4be3 100644
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -125,6 +125,7 @@ struct epass_bmc {
+ 	u32 file_serial;
+ 	u32 file_epoch;
+ 	bool stream_open;
++	bool stream_close_pending;
+ 	bool stream_eof;
+ 	bool stream_boundary;
+ 	bool stream_reader_dirty;
+@@ -150,7 +151,8 @@ struct epass_bmc {
+ 	char control_reply[1024];
+ 	char network_reply[3904];
+ 	char ble_reply[1024];
+-	bool reboot_fel;
++	unsigned long fel_deadline;
++	unsigned long sample_expires;
+ 	unsigned long updated;
+ 	bool valid;
+ 	bool ready;
+@@ -202,7 +204,9 @@ static int bmc_exchange_data(struct epass_bmc *bmc, u32 op,
+ 	u32 epoch = bmc->epoch;
+ 	bool tcp = op == BMC_CONTROL && length >= 8 && !memcmp(payload, "net-tcp ", 8);
+ 	bool file_op = op == BMC_FILE_POLL || op == BMC_FILE_REPLY || tcp;
+-	unsigned long deadline = jiffies + msecs_to_jiffies(300);
++	unsigned long started = jiffies;
++	unsigned long deadline = started + msecs_to_jiffies(300);
++	u32 remaining;
+ 	int ret, attempt;
+
+ 	if (!sequence)
+@@ -264,6 +268,14 @@ static int bmc_exchange_data(struct epass_bmc *bmc, u32 op,
+ 		bmc->tte_encoded = get_unaligned_le32(bmc->rx + 56);
+ 		memcpy(bmc->version, bmc->rx + 64, 32);
+ 		bmc->version[32] = '\0';
++		/* Older EPCT peers leave word 15 zero. Charge the round trip
++		 * against remaining sample lifetime, including scheduling delay.
++		 */
++		remaining = get_unaligned_le32(bmc->rx + 60);
++		if (!remaining)
++			remaining = 6000;
++		bmc->sample_expires = started + (remaining <= 6000 ?
++			remaining * HZ / 1000 : 0);
+ 		bmc->updated = jiffies;
+ 		bmc->valid = true;
+ 		if (op == BMC_CONTROL) {
+@@ -299,6 +311,18 @@ static int bmc_exchange(struct epass_bmc *bmc, u32 op, const char *command)
+ 	return bmc_exchange_data(bmc, op, command, strlen(command));
+ }
+
++/* The mutex serializes retries with open/release. A new successful open
++ * supersedes an old close that may have lost its acknowledgement.
++ */
++static void bmc_retry_stream_close(struct epass_bmc *bmc)
++{
++	if (!bmc->stream_open && bmc->stream_close_pending &&
++	    !bmc_exchange(bmc, BMC_CONTROL, "stream-close")) {
++		bmc->stream_epoch = 0;
++		bmc->stream_close_pending = false;
++	}
++}
++
+ static void bmc_poll(struct work_struct *work)
+ {
+ 	struct epass_bmc *bmc = container_of(to_delayed_work(work),
+@@ -309,6 +333,8 @@ static void bmc_poll(struct work_struct *work)
+ 	ret = bmc_command(bmc, BMC_GET);
+ 	if (ret)
+ 		bmc->valid = false;
++	else if (!bmc->stopping)
++		bmc_retry_stream_close(bmc);
+ 	mutex_unlock(&bmc->lock);
+ 	if (ret)
+ 		dev_warn_ratelimited(&bmc->spi->dev, "BMC status unavailable: %d\n", ret);
+@@ -349,7 +375,8 @@ static int bmc_get_property(struct power_supply *psy,
+ 			POWER_SUPPLY_STATUS_NOT_CHARGING;
+ 		goto out;
+ 	}
+-	if (!(bmc->flags & BMC_BATTERY_VALID) ||
++	if (time_after_eq(jiffies, bmc->sample_expires) ||
++	    !(bmc->flags & BMC_BATTERY_VALID) ||
+ 	    bmc->capacity > 100 || bmc->millivolts > 20000) {
+ 		ret = -ENODATA;
+ 		goto out;
+@@ -555,12 +582,19 @@ static ssize_t ble_request_store(struct device *dev, struct device_attribute *at
+ 	return ret ? ret : count;
+ }
+
++static bool fel_pending(struct epass_bmc *bmc)
++{
++	unsigned long until = READ_ONCE(bmc->fel_deadline);
++
++	return until && time_before(jiffies, until);
++}
++
+ static ssize_t reboot_fel_show(struct device *dev, struct device_attribute *attr,
+ 			       char *buf)
+ {
+ 	struct epass_bmc *bmc = power_supply_get_drvdata(dev_get_drvdata(dev));
+
+-	return sysfs_emit(buf, "%u\n", READ_ONCE(bmc->reboot_fel));
++	return sysfs_emit(buf, "%u\n", fel_pending(bmc));
+ }
+
+ static ssize_t reboot_fel_store(struct device *dev, struct device_attribute *attr,
+@@ -574,9 +608,10 @@ static ssize_t reboot_fel_store(struct device *dev, struct device_attribute *att
+ 	if (ret)
+ 		return ret;
+ 	mutex_lock(&bmc->lock);
+-	ret = bmc->stopping ? -ESHUTDOWN : bmc_command(bmc, BMC_GET);
++	/* Local cancellation must work even if the control link has failed. */
++	ret = !enabled ? 0 : bmc->stopping ? -ESHUTDOWN : bmc_command(bmc, BMC_GET);
+ 	if (!ret)
+-		WRITE_ONCE(bmc->reboot_fel, enabled);
++		WRITE_ONCE(bmc->fel_deadline, enabled ? (jiffies + 30 * HZ ?: 1) : 0);
+ 	mutex_unlock(&bmc->lock);
+ 	return ret ? ret : count;
+ }
+@@ -1096,6 +1131,8 @@ static int bmc_stream_open(struct inode *inode, struct file *file)
+ 		bmc->stream_no_ack = false;
+ 		bmc->stream_ack = 0;
+ 		ret = bmc_stream_notify_locked(bmc, true);
++		/* A lost open reply can also leave the peer in stream mode. */
++		bmc->stream_close_pending = ret != 0;
+ 		if (!ret) {
+ 			kref_get(&bmc->ref);
+ 			bmc->stream_open = true;
+@@ -1116,7 +1153,7 @@ static int bmc_stream_release(struct inode *inode, struct file *file)
+ 	bmc->stream_pos = 0;
+ 	bmc->stream_len = 0;
+ 	if (!bmc->stopping)
+-		(void)bmc_stream_notify_locked(bmc, false);
++		bmc->stream_close_pending = bmc_stream_notify_locked(bmc, false) != 0;
+ 	mutex_unlock(&bmc->lock);
+ 	bmc_put(bmc);
+ 	return 0;
+@@ -1329,8 +1366,13 @@ static int bmc_restart_prepare(struct sys_off_data *data)
+ 	struct epass_bmc *bmc = data->cb_data;
+ 	int ret;
+
+-	if (!READ_ONCE(bmc->reboot_fel))
++	mutex_lock(&bmc->lock);
++	if (!fel_pending(bmc)) {
++		mutex_unlock(&bmc->lock);
+ 		return NOTIFY_DONE;
++	}
++	WRITE_ONCE(bmc->fel_deadline, 0);
++	mutex_unlock(&bmc->lock);
+ 	bmc_stop(bmc);
+ 	mutex_lock(&bmc->lock);
+ 	ret = bmc_command(bmc, BMC_GET);
