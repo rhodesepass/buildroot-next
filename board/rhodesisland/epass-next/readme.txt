@@ -58,6 +58,12 @@ Windows EXE 由 host-upx 压缩，原厂驱动作为独立 RCDATA 资源内置�
 设备端直接向 CD-ROM LUN 提供 ISO，无需在 D1s 上展开到 tmpfs 或数据卷。
 ISO 根目录包含 epass-cast.exe、epass-cast 和 README.md。
 
+无线副屏走 BMC 的 SPI 文件通道。若上一笔 DATA 的回复丢失，BMC 会沿用
+原序号重发。内核仅在同一条流内核对最近一笔 DATA。序号、长度和内容均
+相同时，驱动重发应答并保留当前读取位置。同号不同内容或长度返回 EPROTO。
+验证时让接收端先读完该段，再触发同号重发，确认接收字节数与源流一致。
+此修复随 Linux 内核部署，无需同时更新 BMC 或副屏应用。
+
 R0.5 可替换 C8 开机图（2026-11-30）
 ---------------------------------
 发布构建把板级 logo/boot-logo-480.rgb565.gz 转成独立的 boot-logo.c8.gz。
