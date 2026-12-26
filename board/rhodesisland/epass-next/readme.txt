@@ -293,10 +293,10 @@ and this option converts them with the kernel's built-in UTF-8 path.
 iocharset stays at the default iso8859-1. `-t vfat` keeps those options from
 being offered to msdos, which rejects them.
 
-Nothing starts an MTP daemon, but the overlay still carries umtprd config:
-usb_aio_handler has umtp-responder built into its mtp function, and that
-function copies /etc/umtprd/umtprd_{sd,nosd}.conf over umtprd.conf before it
-loads, picking by whether /sd is actually mounted. The two differ only in
+usb_aio_handler embeds umtp-responder and loads /etc/umtprd/umtprd_sd.conf
+or /etc/umtprd/umtprd_nosd.conf directly at the start of each MTP session.
+The session pins the selected SD mount. After changing cards, reconnect
+and start a new session to select the new mount. The two files differ only in
 whether the card's directories are exported. Both cut the transfer buffers
 from the stock 64K/64K/1M to 16K/16K/64K, which is what 64MB of DRAM affords.
 

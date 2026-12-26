@@ -35,6 +35,13 @@ SD 卡已经挂载但缺少 `app` 或 `assets` 目录时，可执行 `sdmount mo
 刷新操作不会还原安装器已写入的文件，也不会自动替换运行中的进程。
 热插拔脚本按挂载代次重试刷新。epassctl 的本地连接、发送、接收分别限时两秒。
 
+## 电源与驱动
+
+- EPCT 回复偏移 60 字节的 32 位小端数为电池样本剩余有效毫秒。Linux 从请求开始计时，过期后隐藏估算。旧 BMC 的零值沿用六秒兼容窗口。
+- 关闭无线副屏时，若结束请求未确认，Linux 在后续正常状态轮询中补发。重新打开成功会取消旧重试。
+- `epnbmc fel` 与 `mstm-fel` 共用 30 秒的一次性重启请求。主机须核对原端口的 FEL 枚举。
+- SPI 调频出错会终止该次传输，下一次重新调频。IOMMU 刷新超时会拒绝新映射，严格 DMA 路径保留未成功解除的 IOVA。持续超时可能耗尽可分配的 IOVA。
+
 ## 播放与终端
 
 - APP READY 在可见菜单或视频首帧成功提交且显示线程、LVGL 线程仍运行时上报。
@@ -67,3 +74,12 @@ SD 卡已经挂载但缺少 `app` 或 `assets` 目录时，可执行 `sdmount mo
 更换母本时一并更新共享字体仓的 `roles.conf` 和 Buildroot 固定版本。
 构建器清理其专用目录中上次生成的 OTF，主界面、应用和输入法按角色读取新文件。
 部署需同时更新共享字库和对应程序，避免旧程序引用已移除的名称。
+
+从 Buildroot 根目录运行以下检查。三个环境变量分别指向已打板级补丁的 Linux、共享字体和主界面源码目录。
+
+```sh
+tests=board/rhodesisland/epass-next/tests
+python3 "$tests/check_dma_spi.py" "$LINUX_DIR"
+python3 "$tests/check_power_recovery.py" "$LINUX_DIR"
+python3 "$tests/check_font_roles.py" "$FONTS_DIR" "$DRM_SRC"
+```

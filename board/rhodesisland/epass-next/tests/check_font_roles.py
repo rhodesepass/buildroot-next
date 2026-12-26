@@ -1,4 +1,4 @@
-"""Use the real Buildroot font recipe, fontTools and a patched DRM source tree."""
+"""Run with a font source tree and the matching DRM source tree as arguments."""
 import os
 from pathlib import Path
 import shutil

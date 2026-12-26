@@ -1,5 +1,5 @@
 #!/bin/sh
-# Run on a patched usb_aio_handler tree. CC may be a RISC-V cross compiler.
+# CC may be a RISC-V cross compiler.
 set -eu
 src="${1:?pass a patched usb_aio_handler source directory}/src"
 epass="$src/funcs/epass"

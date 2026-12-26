@@ -411,6 +411,7 @@ int main(int argc, char **argv) {
                         "-DEPASS_OPERATOR_CATALOG", f'-DEPASS_OPERATOR_TOOL="{self.exe}"',
                         "-I", PACKAGE / "src", "-I", usb, "-I", usb.parents[1], "-x", "c", "-",
                         *(usb / s for s in sources), usb.parents[1] / "aio_util.c",
+                        usb.parent / "fido/third_party/sha256.c", "-pthread",
                         "-o", responder], input=harness, text=True, check=True)
         for kind, path, op in ((31, "/", "catalog"), (32, "/assets/A", "thumbnail")):
             raw = subprocess.check_output([responder, str(kind), path], timeout=10)
