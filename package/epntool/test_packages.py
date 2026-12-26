@@ -1,7 +1,10 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -13,6 +16,51 @@ import epntool_packages as packages
 
 
 class RetiredTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("busybox"), "requires BusyBox ash")
+    def test_export_checks_both_commands_and_download(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(packages, "UsbSession") as session:
+            overlay = Path(tmp)
+            retired = overlay / "system/retired"
+            output = overlay / "saved.tar.gz"
+
+            def command(cmd):
+                script = cmd.replace("/overlay", tmp)
+                if fault in ("tar", "gzip"):
+                    script = f"{fault}() {{ return 1; }}\n" + script
+                try:
+                    return subprocess.check_output(["busybox", "ash", "-c", script], text=True)
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(cmd) from exc
+
+            def download(path, target):
+                if fault == "usb":
+                    raise OSError("disconnected")
+                if fault == "digest":
+                    target.write_bytes(b"partial")
+                else:
+                    shutil.copyfile(overlay / Path(path).name, target)
+
+            session.command.side_effect = command
+            session.client.file_get.side_effect = download
+            for name in ("legacy", "pending.aB012z", "a" * 64 + ".123456"):
+                source = retired / name / ".hidden"
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b"keep")
+                args = epntool.parser().parse_args(["package", "export-retired", name, "--output", str(output)])
+                for fault in ("tar", "gzip", "usb", "digest", None):
+                    with self.subTest(name=name, fault=fault):
+                        if fault:
+                            with self.assertRaises((RuntimeError, OSError)):
+                                packages.retired(session, args)
+                            self.assertFalse(output.exists())
+                        else:
+                            packages.retired(session, args)
+                            with tarfile.open(output, "r:gz") as archive:
+                                self.assertEqual(archive.extractfile(name + "/.hidden").read(), b"keep")
+                            output.unlink()
+                        self.assertEqual(source.read_bytes(), b"keep")
+                        self.assertFalse(list(overlay.glob(".export-*")))
+
     def test_interrupted_layer(self):
         with patch.object(packages, "UsbSession") as session:
             for item in ("pending", "pending.xyz", "pending.123456/..", "pending.12345;"):

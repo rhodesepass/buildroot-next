@@ -115,11 +115,16 @@ def retired(session, args):
         raise ValueError("使用 --output 指定尚不存在的 tar.gz 文件")
     archive = "/overlay/.export-" + secrets.token_hex(16) + ".tar.gz"
     try:
-        session.command(f"cd {base} && tar czf {archive} {name}")
+        # The board ships gzip separately. An archive of a partial tar stream
+        # can still pass both gzip and the transfer checksum.
+        session.command(f"set -o pipefail && cd {base} && tar cf - {name} | gzip > {archive}")
         with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
             target = Path(tmp)/"retired.tar.gz"
             session.client.file_get(archive,target)
-            if session.command(f"sha256sum {archive}").split()[0] != hashlib.sha256(target.read_bytes()).hexdigest():
+            remote = session.command(f"sha256sum {archive}").split()
+            with target.open("rb") as data:
+                digest = hashlib.file_digest(data, "sha256").hexdigest()
+            if not remote or remote[0] != digest:
                 raise RuntimeError("导出文件校验失败")
             target.rename(args.output)
     finally:
