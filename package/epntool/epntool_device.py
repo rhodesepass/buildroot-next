@@ -169,9 +169,12 @@ def verify_system(args, images, *, boot_ready=False, logo_result=None):
             print(f"VERIFIED {partition} {length} SHA256={digest}")
         if logo_result is not None:
             # The ROM stamps boot_media, but leaves the selected image checksum and lengths intact.
-            output = session.command("for a in 0x2000c 0x20010 0x2003c; do devmem \"$a\" 32 || exit 1; done")
+            streaming = "spi_logo_crc32" in logo_result
+            offsets = "0x2000c 0x20010 0x2003c" + (" 0x20030" if streaming else "")
+            output = session.command(f"for a in {offsets}; do devmem \"$a\" 32 || exit 1; done")
             actual = [int(word, 16) for word in output.splitlines()]
-            expected_logo = [logo_result[key] for key in ("egon_checksum", "egon_len", "gzip_len")]
+            expected_logo = [logo_result["egon_checksum"], logo_result["egon_len"]]
+            expected_logo.extend([0, 0x53384353] if streaming else [logo_result["gzip_len"]])
             dump = session.command("od -An -v -tu1 /proc/device-tree/chosen/srgn,bootinfo")
             info = bytes(int(byte) for byte in dump.split())
             if not 1 < len(info) <= 768 or info[-1] or b"\x00" in info[:-1]:
@@ -180,7 +183,13 @@ def verify_system(args, images, *, boot_ready=False, logo_result=None):
             expected_logo[0] = (expected_logo[0] + info_sum) & 0xffffffff
             if actual != expected_logo:
                 raise RuntimeError(f"Logo 已写入，但启动 SRAM 头不匹配：设备={actual}，期望={expected_logo}")
-            print(f"VERIFIED boot_logo {actual[2]} B，启动 eGON {actual[1]} B，checksum={actual[0]:#010x}")
+            if streaming:
+                dump = session.command("od -An -v -tu1 /proc/device-tree/chosen/srgn,boot-logo")
+                data = bytes(int(byte) for byte in dump.split())
+                if (len(data) != 8 or int.from_bytes(data[:4], "big") != logo_result["gzip_len"] or
+                        int.from_bytes(data[4:], "big") != logo_result["spi_logo_crc32"]):
+                    raise RuntimeError("开机图已写入，但首级通过 SPI 读取的长度或 CRC32 不匹配")
+            print(f"VERIFIED boot_logo {logo_result['gzip_len']} B，启动 eGON {actual[1]} B，checksum={actual[0]:#010x}")
         if boot_ready:
             status = session.command("cd /sys/class/power_supply/epass-bmc && cat boot_ready bmc_version")
             ready, _, version = status.partition("\n")

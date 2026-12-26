@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import Mock, call, patch
 import zlib
 
-from firmware_fixtures import esp_firmware
+from firmware_fixtures import esp_firmware, unified_spl
 
 
 SPEC = importlib.util.spec_from_file_location("flash_esp", Path(__file__).resolve().parents[1] / "flash_esp.py")
@@ -19,12 +19,26 @@ flash_esp = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(flash_esp)
 
 
-def partition(kind, subtype, address, size, label=b"test", flags=0):
+def partition(kind, subtype, address, size, label=None, flags=0):
+    if label is None:
+        label = {(0, 0x10): b"ota_0", (0, 0x11): b"ota_1", (1, 0): b"otadata",
+                 (1, 1): b"phy_init", (1, 2): b"nvs", (1, 0x82): b"storage"}.get((kind, subtype), b"test")
     return struct.pack("<HBBII16sI", 0x50AA, kind, subtype, address, size, label, flags)
 
 
 def table(*entries):
     return b"".join(entries).ljust(4096, b"\xff")
+
+
+COMMON = [partition(1, 2, 0x9000, 0x6000), partition(1, 0, 0xf000, 8192),
+          partition(1, 1, 0x11000, 0x1000)]
+LEGACY = COMMON + [partition(0, 0x10, 0x20000, 0x180000),
+                   partition(0, 0x11, 0x1a0000, 0x180000), partition(1, 0x82, 0x3a0000, 0x60000)]
+LARGE = COMMON + [partition(1, 0x82, 0x12000, 0x1d000),
+                  partition(1, 0x42, 0x2f000, 0x1000, b"logo_meta"),
+                  partition(1, 0x41, 0x30000, 0x10000, b"boot_logo"),
+                  partition(0, 0x11, 0x40000, 0x1e0000),
+                  partition(0, 0x10, 0x220000, 0x1e0000)]
 
 
 def metadata(first, second, corrupt=False):
@@ -54,10 +68,7 @@ def nvs_page(*items):
 
 
 class PendingTest(unittest.TestCase):
-    layout = table(partition(1, 2, 0x9000, 0x6000, b"nvs"),
-                   partition(1, 0, 0xf000, 8192),
-                   partition(0, 0x10, 0x20000, 0x180000),
-                   partition(0, 0x11, 0x1a0000, 0x180000))
+    layout = table(*LEGACY)
     namespace = nvs_item(0, b"app_ota", 7)
     pending = nvs_item(7, b"pending", 1)
 
@@ -133,9 +144,7 @@ def firmware():
 
 class FlashEspTests(unittest.TestCase):
     def setUp(self):
-        self.entries = [partition(1, 0, 0xF000, 8192),
-                        partition(0, 0x10, 0x20000, 0x180000),
-                        partition(0, 0x11, 0x1A0000, 0x180000)]
+        self.entries = LEGACY
 
     def test_model_validation_and_nvs_partition_selection(self):
         for value in ("", "a\nmodel=b", "A" * 49, " A", "A ", "中文", "\x7f"):
@@ -144,20 +153,20 @@ class FlashEspTests(unittest.TestCase):
         for value in ("ArkEPassNext R0.6", "X" * 48, 'A,"B"'):
             self.assertEqual(flash_esp.validate_model(value), value)
         valid = partition(1, 2, 0x9000, 0x6000, b"nvs")
-        parts = flash_esp.parse_layout(table(*self.entries, valid), with_nvs=True)
+        parts = flash_esp.parse_layout(table(*self.entries), with_nvs=True)
         self.assertEqual(parts[2], (0x9000, 0x6000))
         for bad in [(), (partition(1, 2, 0x9000, 0x2000, b"nvs"),),
                     (partition(1, 2, 0x9000, 0x6000, b"nvs", 1),),
                     (partition(1, 1, 0x9000, 0x6000, b"nvs"),),
                     (valid, partition(1, 2, 0x320000, 0x3000, b"nvs"))]:
             with self.assertRaises(ValueError):
-                flash_esp.parse_layout(table(*self.entries, *bad), with_nvs=True)
+                flash_esp.parse_layout(table(*self.entries[1:], *bad), with_nvs=True)
 
     def test_initial_model_uses_real_idf_generator_when_available(self):
         boot = Path(__file__).resolve().parents[2] / "output/images/esp/bootloader.bin"
         if not (boot.parents[2] / "host/opt/esp-idf/venv/bin/python").is_file():
             self.skipTest("需要本地 ESP-IDF SDK")
-        layout = table(*self.entries, partition(1, 2, 0x9000, 0x6000, b"nvs"))
+        layout = table(*self.entries)
         model = 'ArkEPassNext R0.6, "test"'
         address, _, image = flash_esp.initial_model_image(layout, model, boot)
         self.assertEqual((address, len(image)), (0x9000, 0x6000))
@@ -166,7 +175,7 @@ class FlashEspTests(unittest.TestCase):
         self.assertIn(model.encode() + b"\0", image)
 
     def test_initial_model_is_written_only_to_empty_nvs_before_table_commit(self):
-        layout = table(*self.entries, partition(1, 2, 0x9000, 0x6000, b"nvs"))
+        layout = table(*self.entries)
         erased = b"\xff" * 4096
         otadata = erased * 2
         nvs = b"N" * 0x6000
@@ -223,6 +232,57 @@ class FlashEspTests(unittest.TestCase):
         self.assertEqual(ota, (0xF000, 8192))
         self.assertEqual(slots[flash_esp.active_slot(metadata(3, 4))][0], 0x1A0000)
         self.assertEqual(flash_esp.active_slot(metadata(5, 4)), 0)
+
+    def test_reversed_ota_slots_and_exact_map(self):
+        for entries in (LARGE, [*LARGE[:-2], LARGE[-1], LARGE[-2]]):
+            slots, ota = flash_esp.parse_layout(table(*entries))
+            self.assertEqual(ota, (0xf000, 0x2000))
+            self.assertEqual(slots, {0: (0x220000, 0x1e0000), 1: (0x40000, 0x1e0000)})
+        for bad in (LARGE[:4] + LARGE[5:], LARGE[:5] + LARGE[6:],
+                    LARGE[:3] + LARGE[4:], LARGE[:-2] + LEGACY[3:5],
+                    LARGE + [partition(1, 0x40, 0x320000, 0x80000, b"d1s_spl")],
+                    LARGE[:-1] + [partition(0, 0x10, 0x220000, 0x1d0000)],
+                    LARGE[:-1] + [partition(0, 0x10, 0x220000, 0x1e0000, b"ota_1")],
+                    LEGACY + [b"\xff" * 32, LARGE[5]]):
+            with self.subTest(entries=bad), self.assertRaises(ValueError):
+                flash_esp.parse_layout(table(*bad))
+        with self.assertRaises(ValueError):
+            flash_esp.parse_layout(table(*LARGE), capacity=2<<20)
+
+    def test_existing_table_controls_slot_and_rejects_incompatible_bmc_before_writes(self):
+        old = esp_firmware()
+        current = esp_firmware(marker=b"EPN-LAY2")
+        oversized = current.ljust(0x180001, b"\xff")
+        bridge = esp_firmware(marker=b"EPN-MIG2")
+        for layout, payload, address in (
+                (LARGE, current, 0x40000), (LEGACY, current, 0x1a0000), (LEGACY, old, 0x1a0000),
+                (LARGE, old, None), (LARGE, bridge, None), (LEGACY, bridge, None),
+                (LEGACY, oversized, None), (LARGE[:-1], current, None)):
+            with self.subTest(size=len(payload), address=address), tempfile.TemporaryDirectory() as tmp:
+                app = Path(tmp) / "image.bin"
+                app.write_bytes(payload)
+                selected = metadata(1, 2)
+                esp = Mock()
+                esp.run_stub.return_value = esp
+                api = ModuleType("esptool")
+                api.attach_flash = Mock()
+                api.write_flash = Mock()
+                api.read_flash = Mock(side_effect=[table(*layout), selected, payload, selected, table(*layout)])
+                target = ModuleType("esptool.targets.esp32c3")
+                target.ESP32C3ROM = Mock(return_value=esp)
+                modules = {"esptool":api, "esptool.targets":ModuleType("esptool.targets"),
+                           "esptool.targets.esp32c3":target}
+                args = SimpleNamespace(port="test", baud=115200, connect_mode="no-reset",
+                                       app=app, bootloader=None, after="no-reset")
+                with patch.dict(sys.modules, modules):
+                    if address is None:
+                        with self.assertRaises(ValueError):
+                            flash_esp.flash(args)
+                        api.write_flash.assert_not_called()
+                    else:
+                        flash_esp.flash(args)
+                        self.assertEqual(api.write_flash.call_count,1)
+                        self.assertEqual(api.write_flash.call_args.args[1],[(address,payload)])
 
     def test_erased_metadata_selects_first_ota_slot(self):
         self.assertEqual(flash_esp.active_slot(metadata(None, None)), 0)
@@ -386,7 +446,8 @@ class FlashEspTests(unittest.TestCase):
             self.assertEqual(flash_esp.validate_firmware("app.bin"), image)
 
     def test_factory_erases_before_writing_and_ignores_installed_layout(self):
-        layout = table(*self.entries)
+        layout = table(*LARGE)
+        app = esp_firmware(marker=b"EPN-LAY2")
         erased_metadata = metadata(None, None)
         events = Mock()
         esp = Mock(secure_download_mode=False)
@@ -396,7 +457,7 @@ class FlashEspTests(unittest.TestCase):
         api.erase_flash = events.erase
         api.write_flash = events.write
         api.read_flash = events.read
-        api.read_flash.side_effect = [b"BOOT", b"APP", erased_metadata, layout, erased_metadata, layout]
+        api.read_flash.side_effect = [b"BOOT", app, erased_metadata, layout, erased_metadata, layout]
         targets = ModuleType("esptool.targets.esp32c3")
         targets.ESP32C3ROM = Mock(return_value=esp)
         cmds = ModuleType("esptool.cmds")
@@ -419,26 +480,27 @@ class FlashEspTests(unittest.TestCase):
                                    app=directory / "app.bin", bootloader=directory / "bootloader.bin",
                                    boot_logo=directory / "logo.gz", srgnboot=directory / "srgnboot.bin",
                                    after="no-reset", factory_port=port.name)
-            with patch.object(flash_esp, "validate_firmware", side_effect=[b"APP", b"BOOT"]), \
+            with patch.object(flash_esp, "validate_firmware", side_effect=[app, b"BOOT"]), \
                     patch.object(flash_esp, "validate_logo", return_value=b"logo"), \
                     patch.object(flash_esp, "logo_for_app", return_value=(b"firmware", (1, 2, 3))), \
                     patch.object(flash_esp, "write_logo"), patch.object(flash_esp.time, "sleep"):
                 flash_esp.flash(args)
         self.assertEqual([call[0] for call in events.mock_calls[:3]], ["control", "erase", "write"])
         self.assertEqual(api.write_flash.call_args_list[0].args[1],
-                         [(0, b"BOOT"), (0x20000, b"APP"), (0xf000, erased_metadata)])
+                         [(0, b"BOOT"), (0x220000, app), (0xf000, erased_metadata)])
         self.assertEqual(api.write_flash.call_args_list[1].args[1], [(0x8000, layout)])
         esp.hard_reset.assert_not_called()
 
     def test_first_install_commits_table_after_verified_images(self):
         erased = b"\xff" * 4096
-        original = table(*self.entries)
+        original = table(*LARGE)
+        app = esp_firmware(marker=b"EPN-LAY2")
         esp = Mock()
         esp.run_stub.return_value = esp
         api = ModuleType("esptool")
         api.attach_flash = Mock()
         api.write_flash = Mock()
-        api.read_flash = Mock(side_effect=[erased, b"BOOT", b"APP", erased * 2,
+        api.read_flash = Mock(side_effect=[erased, b"BOOT", app, erased * 2,
                                            original, erased * 2, original])
         target = ModuleType("esptool.targets.esp32c3")
         target.ESP32C3ROM = Mock(return_value=esp)
@@ -451,10 +513,10 @@ class FlashEspTests(unittest.TestCase):
             args = SimpleNamespace(port="test", baud=115200, connect_mode="no-reset",
                                    app=directory / "app.bin", bootloader=directory / "bootloader.bin",
                                    after="hard-reset")
-            with patch.object(flash_esp, "validate_firmware", side_effect=[b"APP", b"BOOT"]):
+            with patch.object(flash_esp, "validate_firmware", side_effect=[app, b"BOOT"]):
                 flash_esp.flash(args)
         writes = [call.args[1] for call in api.write_flash.call_args_list]
-        self.assertEqual(writes, [[(0, b"BOOT"), (0x20000, b"APP"), (0xf000, erased * 2)],
+        self.assertEqual(writes, [[(0, b"BOOT"), (0x220000, app), (0xf000, erased * 2)],
                                   [(0x8000, original)]])
         esp.hard_reset.assert_called_once()
 
@@ -505,21 +567,22 @@ def logo_app(boot):
 
 
 class LogoNor:
-    def __init__(self):
-        self.data = bytearray(b"\xff" * flash_esp.LOGO_SPAN)
+    def __init__(self, single=False):
+        self.base = 0x2f000 if single else 0x320000
+        self.data = bytearray(b"\xff" * (0x11000 if single else 0x80000))
         self.operations = []
         self.write_enabled = False
 
     def read(self, esp, address, size, no_progress):
         assert esp is self and no_progress
-        start = address - flash_esp.LOGO_BASE
+        start = address - self.base
         assert 0 <= start <= len(self.data) - size
         return bytes(self.data[start:start + size])
 
     def write(self, esp, images, **options):
         assert esp is self and options["flash_size"] == "keep"
         for address, data in images:
-            start = address - flash_esp.LOGO_BASE
+            start = address - self.base
             sectors = (len(data) + 4095) // 4096
             assert start % 4096 == 0 and 0 <= start <= len(self.data) - 4096 * sectors
             self.data[start:start + 4096 * sectors] = b"\xff" * (4096 * sectors)
@@ -535,8 +598,8 @@ class LogoNor:
             self.write_enabled = True
             return
         assert command == 0x02 and addr_len == 24 and self.write_enabled
-        assert addr in (flash_esp.LOGO_BASE, flash_esp.LOGO_BASE + flash_esp.LOGO_SPAN // 2)
-        start = addr - flash_esp.LOGO_BASE
+        assert addr == self.base or self.base == 0x320000 and addr == 0x360000
+        start = addr - self.base
         for i, byte in enumerate(data):
             self.data[start + i] &= byte
             self.operations.append(("commit", i))
@@ -547,7 +610,7 @@ class LogoNor:
         return 2 if self.write_enabled else 0
 
     def record(self, index):
-        return self.read(self, flash_esp.LOGO_BASE + index * flash_esp.LOGO_SPAN // 2,
+        return self.read(self, self.base + index * flash_esp.LOGO_SPAN // 2,
                          flash_esp.LOGO_RECORD.size + 4, True)
 
 
@@ -562,11 +625,10 @@ class FlashLogoTests(unittest.TestCase):
     def store(self, data=None):
         nor = self.nor
         return flash_esp.write_logo(nor, nor.read, nor.write, self.data if data is None else data,
-                                    self.fingerprint, self.info)
+                                    self.fingerprint, self.info, slots=flash_esp.LEGACY_SLOTS)
 
     def test_layout_and_unregistered_hole(self):
-        entries = [partition(1, 0, 0xf000, 8192), partition(0, 0x10, 0x20000, 0x180000),
-                   partition(0, 0x11, 0x1a0000, 0x180000), partition(1, 0x82, 0x3a0000, 0x60000)]
+        entries = LEGACY
         flash_esp.parse_layout(table(*entries), check_logo=True)
         for kind, name in ((0x40, b"d1s_spl"), (0x41, b"boot_logo")):
             logo = struct.pack("<HBBII16sI", 0x50aa, 1, kind, 0x320000, 0x80000, name, 0)
@@ -576,8 +638,33 @@ class FlashLogoTests(unittest.TestCase):
                                            (0x360000, 0x40000, b"other", 0),
                                            (0x320000, 0x80000, b"boot_logo", 1)):
             logo = struct.pack("<HBBII16sI", 0x50aa, 1, 0x41, offset, span, name, flags)
-            with self.assertRaisesRegex(ValueError, "conflicts"):
+            with self.assertRaisesRegex(ValueError, "conflict"):
                 flash_esp.parse_layout(table(*entries, logo), check_logo=True)
+
+    def test_single_logo_invalidates_before_data_and_commits_after_readback(self):
+        nor = LogoNor(single=True)
+        slots, _ = flash_esp.parse_layout(table(*LARGE))
+        def store(data, read=nor.read):
+            return flash_esp.write_logo(nor, read, nor.write, data, self.fingerprint, self.info, slots=slots)
+        store(self.data)
+        self.assertEqual(flash_esp.newest_logo([nor.record(0)]), (0, 1))
+        nor.operations.clear()
+        store(self.data)
+        self.assertEqual(nor.operations, [])
+        def bad_payload(target, address, length, no_progress):
+            if address == 0x30000:
+                self.assertEqual(nor.record(0)[:4], bytes(4))
+                return bytes(length)
+            return nor.read(target,address,length,no_progress)
+        with self.assertRaisesRegex(ValueError, "readback mismatch"):
+            store(logo_asset(5), bad_payload)
+        self.assertEqual(flash_esp.newest_logo([nor.record(0)]), (None, 0))
+        self.assertEqual([op for op in nor.operations if op[0] == "erase"], [("erase",4096)])
+        nor.operations.clear()
+        store(bytes([1]) * 65536)
+        self.assertEqual(nor.data[4096:], bytes([1]) * 65536)
+        self.assertEqual([op for op in nor.operations if op[0] == "erase"], [("erase",4096),("erase",0)])
+        self.assertEqual(nor.operations[-4:], [("commit", i) for i in range(4)])
 
     def test_bind_to_actual_drom_and_capacity(self):
         app = logo_app(self.boot)
@@ -613,6 +700,35 @@ class FlashLogoTests(unittest.TestCase):
         self.store()
         self.assertEqual(flash_esp.newest_logo([self.nor.record(0), self.nor.record(1)]), (1, 2))
 
+    def test_streamed_logo_keeps_full_capacity_and_bare_header(self):
+        spl, bridge = unified_spl()
+        self.assertEqual(flash_esp.recovery_bridge(spl), bridge)
+        firmware, base = flash_esp.logo_for_app(logo_app(spl), bytes(65536))
+        self.assertTrue(base.spi_logo)
+        data = bytes([1]) * 65536
+        for single in (True, False):
+            nor = LogoNor(single=single)
+            slots = flash_esp.LARGE_SLOTS if single else flash_esp.LEGACY_SLOTS
+            receipt = flash_esp.write_logo(nor, nor.read, nor.write, data, firmware, base, slots=slots)
+            self.assertEqual(receipt, dict(gzip_len=65536, egon_len=len(spl), egon_checksum=base.checksum,
+                                           spi_logo_crc32=zlib.crc32(data)))
+            fields = flash_esp.LOGO_RECORD.unpack_from(nor.record(0))
+            self.assertEqual(fields[5:7], fields[7:9])
+        with self.assertRaisesRegex(ValueError, "capacity"):
+            flash_esp.logo_record(0, data + b"x", firmware, base)
+
+    def test_invalid_recovery_rejected_even_with_valid_egon_checksum(self):
+        spl, _ = unified_spl()
+        offset, length = struct.unpack_from("<II", spl, 68)
+        for at in (64, 70, 73, 77, 120, 128, offset + 3, offset + length - 8):
+            with self.subTest(at=at):
+                bad = bytearray(spl)
+                bad[at] ^= 0x40
+                struct.pack_into("<I", bad, 12, 0x5f0a6c39)
+                struct.pack_into("<I", bad, 12, flash_esp.word_sum(bad))
+                with self.assertRaisesRegex(ValueError, "bridge|BootInfo"):
+                    flash_esp.base_info(bad)
+
     def test_rollover_and_torn_metadata(self):
         before, _ = flash_esp.logo_record(0xffffffff, self.data, self.fingerprint, self.info)
         self.nor.data[:len(before)] = before
@@ -646,7 +762,7 @@ class FlashLogoTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ValueError, "readback"):
             flash_esp.write_logo(self.nor, wrong, self.nor.write, logo_asset(4),
-                                 self.fingerprint, self.info)
+                                 self.fingerprint, self.info, slots=flash_esp.LEGACY_SLOTS)
         self.assertEqual(flash_esp.newest_logo([old, self.nor.record(1)]), (0, 1))
 
     def test_commit_timeout_and_protection(self):
@@ -676,9 +792,7 @@ class FlashLogoTests(unittest.TestCase):
 
     def test_logo_only_and_combined_single_rom_session(self):
         slots = [(0x20000, 0x180000), (0x1a0000, 0x180000)]
-        parts = table(partition(1, 0, 0xf000, 8192),
-                      *(partition(0, 0x10 + i, *slot) for i, slot in enumerate(slots)),
-                      partition(1, 0x82, 0x3a0000, 0x60000))
+        parts = table(*LEGACY)
         ota = metadata(1, 2)
         for update_app in (False, True):
             with self.subTest(update_app=update_app), tempfile.TemporaryDirectory() as tmp:

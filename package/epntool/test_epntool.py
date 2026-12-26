@@ -150,6 +150,35 @@ class CommandTest(unittest.TestCase):
                                                "--no-bmc-bl", "--dry-run")))
             probe.assert_not_called()
 
+    def test_large_slot_is_confirmed_before_requesting_fel(self):
+        for text, ok in [("",False),("bmc_layout=1\nbmc_slot_size=1572864",False),
+                         ("bmc_layout=2\nbmc_slot_size=1966080",True),
+                         ("bmc_layout=2\nbmc_slot_size=1966080\nbmc_layout=2",False)]:
+            with self.subTest(text=text), patch("epntool_device.UsbSession") as connection:
+                session=connection.return_value.__enter__.return_value
+                session.client.devinfo.return_value={"platform":"srgncity", "arch":"riscv64"}
+                session.command.return_value=text
+                args=self.args("flash","--bmc")
+                args.large_bmc=True
+                if ok:
+                    epntool.request_usb_fel(args)
+                    session.execute.assert_called_once_with("fel")
+                else:
+                    with self.assertRaises(RuntimeError):
+                        epntool.request_usb_fel(args)
+                    session.execute.assert_not_called()
+
+    def test_large_combo_from_fel_stops_before_nand(self):
+        usb = epntool.backend("flash")
+        app = esp_firmware(marker=b"EPN-LAY2").ljust(0x180001, b"\xff")
+        (self.images / "esp/epass_bmc.bin").write_bytes(app)
+        with patch.object(epntool, "backend", return_value=usb), patch.object(epntool, "need_tools"), \
+                patch.object(epntool, "flash_target", return_value=(self.root/"1-2", False)), \
+                patch.object(epntool.importlib.util, "find_spec", return_value=object()), \
+                patch.object(usb, "flash_usb") as nand, self.assertRaisesRegex(RuntimeError, "容量"):
+            asyncio.run(epntool.flash(self.args("flash", "--bmc")))
+        nand.assert_not_called()
+
     def test_only_bmc_target_combinations(self):
         usb = epntool.backend("flash")
         for targets in (("bmc",), ("boot", "bmc"), ("bmc", "logo")):

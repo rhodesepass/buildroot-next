@@ -139,7 +139,7 @@ async def boot_logo(args):
                              or response.get("gzip_crc32") != zlib.crc32(data)):
         raise RuntimeError("BMC 回复的 Logo 与上传内容不符，请用 logo status 查询")
     if args.logo_action == "reset" and response["source"] != "default":
-        raise RuntimeError("BMC 未确认恢复默认 Logo")
+        raise RuntimeError("BMC 未确认恢复默认启动界面")
     print(json.dumps(response, ensure_ascii=False, indent=2))
 
 
@@ -509,14 +509,27 @@ def fel_present():
     return backend("flash").d1_fel_present()
 
 
-async def ensure_fel(args):
+def require_large_slots(info):
+    if (not isinstance(info, dict) or info.get("bmc_migration", 0) != 0 or
+            type(info.get("bmc_layout")) is not int or info["bmc_layout"] != 2 or
+            type(info.get("bmc_slot_size")) is not int or info["bmc_slot_size"] != 0x1e0000):
+        raise RuntimeError("未确认新版 BMC 大槽，已在写入 NAND 前停止。请先单独更新 BMC")
+
+
+async def ensure_fel(args, *, large_bmc=False):
     if await asyncio.to_thread(fel_present):
+        if large_bmc:
+            raise RuntimeError("已进入 FEL，无法确认大槽容量。请先用 --only bmc 单独更新")
         print("已在 FEL，跳过 BLE。")
         return
     if args.manual_fel:
         print("等待手动进入 FEL……")
     elif getattr(args, "via", "ble") == "usb":
         await asyncio.to_thread(request_usb_fel, args)
+    elif large_bmc:
+        async with connect_device(args, lock=False) as client:
+            require_large_slots(json.loads(await control(client, "device-info", args.timeout)))
+            print(await control(client, "fel", args.timeout))
     else:
         print(await device_command(args, "fel", lock=False))
     deadline = time.monotonic() + args.timeout
@@ -530,6 +543,17 @@ async def ensure_fel(args):
 def request_usb_fel(args):
     from epntool_device import UsbSession
     with UsbSession(args) as session:
+        if getattr(args, "large_bmc", False):
+            usb_identity(session)
+            info = {}
+            lines = session.command("tr -d '\\000' </proc/device-tree/chosen/srgn,bootinfo")
+            for line in lines.splitlines():
+                key, _, value = line.partition("=")
+                if key in ("bmc_layout", "bmc_slot_size", "bmc_migration"):
+                    if key in info or not re.fullmatch("[0-9]{1,8}", value):
+                        raise RuntimeError("启动信息中的 BMC 分区参数无效")
+                    info[key] = int(value)
+            require_large_slots(info)
         print(session.execute("fel"))
 
 
@@ -740,6 +764,9 @@ async def flash_snapshot(args, source, usb, options, stages):
         raise RuntimeError("当前 Python 缺少 esptool>=5,<6")
     target = flash_target(usb)
     requested_fel = target is None
+    large_bmc = bool(stages and options.large_bmc and not options.factory)
+    if large_bmc and (target or args.manual_fel):
+        raise RuntimeError("维护模式下无法在写入 NAND 前确认 BMC 槽容量，请先用 --only bmc 单独更新")
     if args.serial and (target or args.manual_fel or args.via != "usb"):
         raise RuntimeError("指定 --serial 时需通过 --via usb 从 APP 模式请求 FEL，请断开其他维护设备")
     if requested_fel:
@@ -747,11 +774,14 @@ async def flash_snapshot(args, source, usb, options, stages):
             port = fel_app_port(usb, args.serial)
             if port is None:
                 raise RuntimeError("未发现目标 APP USB 设备")
-            request = argparse.Namespace(usb_port=port, serial=args.serial, timeout=args.timeout)
+            request = argparse.Namespace(usb_port=port, serial=args.serial, timeout=args.timeout, large_bmc=large_bmc)
             await asyncio.to_thread(request_usb_fel, request)
             target = (port, False)
         else:
-            await ensure_fel(args)
+            if large_bmc:
+                await ensure_fel(args, large_bmc=True)
+            else:
+                await ensure_fel(args)
             target = flash_target(usb)
             if target is None or target[1]:
                 raise RuntimeError("未能定位请求进入 FEL 的 USB 端口")
@@ -941,12 +971,14 @@ def ota_fields(reply):
     fields = {}
     for item in reply.split():
         key, _, value = item.partition("=")
-        if not key or key in fields or not re.fullmatch(r"[0-9]{1,10}", value) or int(value) > 0xffffffff:
+        pattern = r"-?[0-9]{1,10}" if key == "guard_error" else r"[0-9]{1,10}"
+        if not key or key in fields or not re.fullmatch(pattern, value) or not -0x80000000 <= int(value) <= 0xffffffff:
             raise RuntimeError("OTA 状态字段无效，停止操作")
         fields[key] = int(value)
     required = {"pending", "requested", "stage", "state", "session", "ack", "consumed",
                 "durable", "error", "bmc_staged", "bmc_committed"}
-    if set(fields) not in (required, required | {"repair", "finished"}):
+    if set(fields) not in (required, required | {"repair", "finished"},
+                           required | {"repair", "finished", "guard_error"}):
         raise RuntimeError("OTA 状态不完整或格式未知，停止操作")
     return fields
 
@@ -957,7 +989,7 @@ def ota_committed(fields, args):
     expected = {"stage": 3 if args.target == "bmc" else 2, "state": 4, "error": 0,
                 "session": args.session, "ack": 2 + (args.size + 2015) // 2016,
                 "consumed": args.size, "durable": args.size, "bmc_staged": bmc}
-    if fields.get("repair", 0) or any(fields[k] != v for k, v in expected.items()):
+    if fields.get("guard_error", 0) or fields.get("repair", 0) or any(fields[k] != v for k, v in expected.items()):
         raise RuntimeError("OTA 目标、会话或 END 回执不符，或仍需修复分区，停止操作")
     state = fields["pending"], fields["requested"], fields["bmc_committed"]
     if state == (1, 1, 0) and not fields.get("finished", 0):
@@ -970,7 +1002,7 @@ def ota_committed(fields, args):
 async def ota_recover(args):
     query = args.action == "ota-status"
     if not query:
-        limit = 0x180000 if args.target == "bmc" else 28 << 20
+        limit = backend("flash_esp").LARGE_LIMIT if args.target == "bmc" else 28 << 20
         if not (0 < args.session <= 0xffffffff and 0 < args.size <= limit):
             raise ValueError("需要本轮 END 回执的正整数会话号和有效字节数")
     async with connect_device(args) as client:

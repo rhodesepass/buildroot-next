@@ -2,6 +2,7 @@
 """通过已建立的 Wi-Fi 会话更新 ESP32-C3 本体 app。"""
 import argparse
 import hashlib
+import importlib.util
 import http.client
 import json
 import math
@@ -15,6 +16,10 @@ from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlsplit, urlunsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
+
+SPEC = importlib.util.spec_from_file_location("flash_esp", Path(__file__).with_name("flash_esp.py"))
+layout = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(layout)
 
 
 class NoRedirect(HTTPRedirectHandler):
@@ -39,8 +44,10 @@ def endpoint_and_token(url, environ=None):
 def validate_image(data):
     if len(data) < 288 or data[0] != 0xe9:
         raise ValueError('不是有效的 ESP app 镜像：至少 288 字节且首字节必须是 0xe9')
-    if len(data) > 0x180000:
-        raise ValueError('ESP app 镜像超过当前 1.5 MiB OTA 槽大小')
+    if len(data) > layout.LARGE_LIMIT:
+        raise ValueError('ESP app 镜像超过最大 OTA 槽容量')
+    if data[288:296] == layout.MIGRATION_MARKER:
+        raise ValueError('过渡固件不能通过常规 OTA 安装')
 
 
 def send_image(connection, data, timeout, progress):
@@ -142,6 +149,8 @@ def main(argv=None):
         if args.firmware is not None:
             data = args.firmware.read_bytes()
             validate_image(data)
+            info = request_json(endpoint, token, timeout=args.timeout)
+            layout.validate_reported_target(data, info)
             print(f'ESP app: {len(data)} 字节，SHA256={hashlib.sha256(data).hexdigest()}', flush=True)
             result = request_json(endpoint, token, data, args.timeout, progress=print)
             if (result.get('status') != 'staged' or result.get('reboot') is not False

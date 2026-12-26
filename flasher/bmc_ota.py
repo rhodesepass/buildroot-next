@@ -17,12 +17,15 @@ from pathlib import Path
 FIT_SPEC = importlib.util.spec_from_file_location("boot_fit", Path(__file__).with_name("boot_fit.py"))
 boot_fit = importlib.util.module_from_spec(FIT_SPEC)
 FIT_SPEC.loader.exec_module(boot_fit)
+ESP_SPEC = importlib.util.spec_from_file_location("esp_ota", Path(__file__).with_name("esp_ota.py"))
+esp = importlib.util.module_from_spec(ESP_SPEC)
+ESP_SPEC.loader.exec_module(esp)
 
 MAGIC = 0x31555042
 UUID = '6e40000{}-b5a3-f393-e0a9-e50e24dcca9e'
 CONTROL, UPLOAD, STATUS = (UUID.format(n) for n in (4, 6, 7))
 TARGETS = {'boot': 1, 'rootfs': 2, 'opensbi': 3, 'verify': 5, 'bmc': 7}
-LIMITS = {1: 10 << 20, 2: 28 << 20, 3: 1 << 20, 5: 32 << 20, 7: 0x180000}
+LIMITS = {1: 10 << 20, 2: 28 << 20, 3: 1 << 20, 5: 32 << 20, 7: esp.layout.LARGE_LIMIT}
 
 
 def frame(op, session, seq, offset=0, payload=b''):
@@ -57,8 +60,8 @@ def validate_image(data, target):
         raise ValueError('镜像为空或超出目标大小限制')
     if target == 2 and len(data) % (128 << 10):
         raise ValueError('rootfs UBI 镜像必须按 128 KiB 对齐')
-    if target == 7 and (len(data) < 288 or data[0] != 0xe9):
-        raise ValueError('bmc 必须是至少 288 字节、首字节为 0xe9 的 ESP app 镜像')
+    if target == 7:
+        esp.validate_image(data)
 
 
 def image_frames(data, target, session):
@@ -102,6 +105,10 @@ class Uploader:
                 raise RuntimeError(reply)
             await asyncio.sleep(.1)
         raise TimeoutError('控制命令回复超时')
+
+    async def check_bmc(self, data):
+        info = json.loads(await self.control('device-info'))
+        esp.layout.validate_reported_target(data, info)
 
     async def bmc_staged(self):
         fields = (await self.control('ota-status')).split()
@@ -277,12 +284,13 @@ class HttpUploader(Uploader):
             raise RuntimeError('BMC 已提交或暂存状态未知，请先核对设备状态')
         return info['staged']
 
+    async def check_bmc(self, data):
+        info = json.loads(await self.request('GET', '/v1/bmc/firmware'))
+        esp.layout.validate_reported_target(data, info)
+
     async def stage_bmc(self, data):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location('esp_ota', Path(__file__).with_name('esp_ota.py'))
-        esp = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(esp)
         info = await asyncio.to_thread(esp.request_json, self.firmware_url, self.token, timeout=self.timeout)
+        esp.layout.validate_reported_target(data, info)
         slot = info.get('running_partition')
         if (slot not in ('ota_0', 'ota_1') or info.get('boot_partition') != slot
                 or info.get('staged') is not False or info.get('committed') is not False):
@@ -431,6 +439,7 @@ async def update_transaction(uploader, args, images):
         if not other and isinstance(uploader, HttpUploader):
             await uploader.stage_bmc(data)
             continue
+        await uploader.check_bmc(data)
         reply = await uploader.control('ota-bmc')
         await uploader.wait_stage(3)
         session = await uploader.upload(data, target)

@@ -192,6 +192,30 @@ def verify_system_images(manifest):
             raise ValueError(f"整机包缺少有效的 {name} 或构建标识不一致，请重新构建")
 
 
+def bmc_release_fields(archive, manifest):
+    from epntool import backend
+    helper = backend("flash_esp")
+    app_name, table_name = "esp/epass_bmc.bin", "esp/partition-table.bin"
+    firmware = manifest.get("esp_firmware", {})
+    fields = {k: firmware[k] for k in ("bmc_layout","bmc_bytes") if k in firmware}
+    names = [k for k,v in manifest["artifacts"].items() if v.get("ota_target") == "bmc"]
+    if not names and not fields and app_name not in manifest["artifacts"]:
+        return {}
+    if names != [app_name] or app_name not in archive.namelist() or archive.getinfo(app_name).file_size > helper.LARGE_LIMIT:
+        raise ValueError("BMC 制品或镜像长度无效")
+    app = helper.validate_firmware(app_name, role="app", data=archive.read(app_name))
+    if table_name in manifest["artifacts"]:
+        actual = helper.release_bmc_fields(archive.read(table_name), app)
+    else:
+        if app[288:296] == helper.LAYOUT_MARKER:
+            raise ValueError("新版 BMC 缺少分区表")
+        helper.validate_app_target(app, 1)
+        actual = {}
+    if fields != actual or any(type(n) is not int for n in fields.values()):
+        raise ValueError("BMC 分区布局或镜像字节数与发布清单不一致")
+    return actual
+
+
 def bundle(images, output):
     if not output or output.exists():
         raise ValueError("使用 --output 指定尚不存在的 zip 文件")
@@ -217,6 +241,7 @@ def bundle(images, output):
             packed, items = release_catalog(archive)
             if packed != manifest:
                 raise ValueError("打包期间发布清单发生变化")
+            bmc_release_fields(archive, packed)
             for name, row in packed["artifacts"].items():
                 with archive.open(name) as payload:
                     if (archive.getinfo(name).file_size != row["bytes"] or

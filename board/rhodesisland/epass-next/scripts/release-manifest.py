@@ -103,7 +103,12 @@ def generate(images, config, bmc_override=None):
                                                     ota_target='bmc' if name == esp['ota_file'] else None)
         builder = bmc_builder(package)
         app = builder.validate_app(images / 'esp/epass_bmc.bin', esp['version'], esp.get('app_elf_sha256'))
-        if esp.get('recovery_spl_sha256') != builder.recovery_digest(images, app):
+        fields = builder.layout_fields(images / 'esp', app)
+        declared = {k: esp[k] for k in ('bmc_layout', 'bmc_bytes') if k in esp}
+        if fields != declared or any(type(v) is not int for v in declared.values()):
+            raise ValueError('stale BMC layout or application size; rebuild epass-bmc-firmware')
+        recovery = {k: esp[k] for k in ('recovery_spl_sha256', 'recovery_bridge_sha256') if k in esp}
+        if recovery != builder.recovery_fields(images, app):
             raise ValueError('stale recovery SPL manifest; rebuild epass-bmc-firmware')
         result['esp_firmware'] = esp
         result['optional_ota_targets'].append('bmc')

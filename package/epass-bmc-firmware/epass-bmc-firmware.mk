@@ -24,7 +24,6 @@ define EPASS_BMC_FIRMWARE_BUILD_CMDS
 		--source $(@D) --sdk $(HOST_DIR)/opt/esp-idf \
 		$(EPASS_BMC_FIRMWARE_SOURCE_ARGS) \
 		--cmake $(BR2_CMAKE) --ninja $(HOST_DIR)/bin/ninja \
-		--uopbridge-image "$(BINARIES_DIR)/uopbridge/d1s-recovery-spl.bin" \
 		--srgnboot-image "$(BINARIES_DIR)/srgnboot.bin" \
 		--jobs $(PARALLEL_JOBS)
 endef

@@ -92,6 +92,22 @@ static void publish(const char *version,enum fault mode)
 
 int main(int argc,char **argv)
 {
+    char info[]="bmc_slot=ota_0\nbmc_layout=2\nbmc_slot_size=1966080\n";
+    FILE *stream=fmemopen(info,sizeof(info)-1,"r");
+    json_auto_t *fw=json_object();
+    assert(stream);
+    import_bootinfo(fw,stream);
+    fclose(stream);
+    assert(!strcmp(str(fw,"bmc_slot"),"ota_0"));
+    assert(json_integer_value(json_object_get(fw,"bmc_layout"))==2);
+    assert(json_integer_value(json_object_get(fw,"bmc_slot_size"))==1966080);
+    char legacy[]="bmc_slot=ota_1\nbmc_slot_size=0x180000\n";
+    stream=fmemopen(legacy,sizeof(legacy)-1,"r");
+    assert(stream);
+    json_object_clear(fw);
+    import_bootinfo(fw,stream);
+    fclose(stream);
+    assert(json_object_size(fw)==1 && !strcmp(str(fw,"bmc_slot"),"ota_1"));
     assert(argc==3 && !mkdir(RUN,0700) && !mkdir(LIVE,0700));
     json_auto_t *meta=json_object();
     put(meta,"package","epass-test");

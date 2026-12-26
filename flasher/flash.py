@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import tempfile
+import zlib
 from pathlib import Path
 
 FIT_SPEC = importlib.util.spec_from_file_location("boot_fit", Path(__file__).with_name("boot_fit.py"))
@@ -228,6 +229,7 @@ def parser():
 
 
 def prepare(args):
+    args.large_bmc = False
     if args.factory:
         if not args.system or args.only:
             raise ValueError("--factory 必须完整刷写系统")
@@ -308,6 +310,9 @@ def prepare(args):
             logo = helper.validate_logo(args.boot_logo, args.images / "srgnboot.bin")
         if args.esp:
             app = helper.validate_firmware(args.esp_image, role="app")
+            args.large_bmc = len(app) > 0x180000
+            if args.large_bmc:
+                helper.validate_app_target(app, 2)
         if args.esp_bootloader:
             bootloader = helper.validate_firmware(args.esp_bootloader, role="bootloader")
             initial = helper.startup_layout(args.esp_bootloader, check_logo=bool(args.boot_logo),
@@ -315,7 +320,11 @@ def prepare(args):
             args.can_initialize = initial is not None
             if initial:
                 table, slots, _, _, _ = initial
-                helper.prepare_images(slots, 0, args.esp_image, args.esp_bootloader, (app, bootloader))
+                if args.factory:
+                    helper.prepare_images(slots, 0, args.esp_image, args.esp_bootloader, (app, bootloader))
+                else:
+                    args.can_initialize = (len(app) <= slots[0][1] and
+                                           (slots != helper.LARGE_SLOTS or app[288:296] == helper.LAYOUT_MARKER))
                 if args.initial_model is not None:
                     helper.initial_model_image(table, args.initial_model, args.esp_bootloader)
         if args.factory:
@@ -331,7 +340,7 @@ def initialization_report(args):
         return "保留 bootloader，仅支持已有分区布局的 ESP"
     if args.can_initialize:
         return "ESP 首刷文件已核对，空片将选择 ota_0，已有布局沿用设备选槽"
-    return "ESP 首刷文件不齐，仅支持已有分区布局，空片将停止写入"
+    return "ESP 首刷文件不齐或与应用不匹配，仅支持已有分区布局，空片将停止写入"
 
 
 def snapshot(args, stages, directory):
@@ -652,8 +661,12 @@ def flash_peripherals(args):
             if not isinstance(receipt, dict) or any(type(receipt.get(key)) is not int for key in fields):
                 raise ValueError("未收到有效的 Logo 回读凭据")
             length = receipt["egon_len"]
+            streaming = "spi_logo_crc32" in receipt
+            if streaming and (type(receipt["spi_logo_crc32"]) is not int or
+                              receipt["spi_logo_crc32"] != zlib.crc32(args.boot_logo.read_bytes())):
+                raise ValueError("Logo 回读凭据与所选资产或 SRAM 布局不符")
             if (receipt["gzip_len"] != args.boot_logo.stat().st_size or
-                    not 2048 + receipt["gzip_len"] <= length <= 0x1e000 or
+                    not 2048 + (0 if streaming else receipt["gzip_len"]) <= length <= 0x1e000 or
                     length % 1024 or not 0 <= receipt["egon_checksum"] <= 0xffffffff):
                 raise ValueError("Logo 回读凭据与所选资产或 SRAM 布局不符")
     if args.factory:
@@ -701,6 +714,8 @@ def run_flash(ap, args, directory):
             if args.boot_logo:
                 print(f"ESP boot_logo <- {args.boot_logo}")
         return
+    if stages and args.large_bmc and not args.factory:
+        raise ValueError("FEL 无法在写入 NAND 前确认 BMC 槽容量，请先通过 --no-system 单独更新 BMC")
     for command in ["xfel"] + (["dfu-util"] if args.system else []) + ([args.openocd] if args.factory else []):
         if shutil.which(command) is None:
             ap.error(f"找不到工具：{command}")

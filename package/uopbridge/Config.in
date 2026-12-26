@@ -2,4 +2,4 @@ config BR2_PACKAGE_UOPBRIDGE
 	bool "uopbridge"
 	depends on BR2_riscv && BR2_RISCV_64
 	help
-	  Build the srgncity USB bridge and display rescue image.
+	  Build the srgncity USB bridge for FEL, DFU and display rescue.

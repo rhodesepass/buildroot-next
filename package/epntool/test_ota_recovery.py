@@ -46,6 +46,22 @@ class RecoveryTest(unittest.TestCase):
         self.assertEqual((fields["device_id"], fields["session"], fields["bmc_committed"]), (self.owner, 42, 1))
         self.assertEqual(self.calls, ["ota-status"])
 
+    def test_guard_error_and_new_slot_receipts(self):
+        size=0x1e0000
+        ack=2+(size+2015)//2016
+        done=self.done.replace("3000",str(size)).replace("ack=4",f"ack={ack}")
+        self.drive("ota-reboot",[done + " guard_error=0","ok"],size=str(size))
+        self.assertEqual(self.calls,["ota-status","ota-reboot"])
+        for value in (-1,0x1101):
+            reply=done+f" guard_error={value}"
+            self.assertEqual(json.loads(self.drive("ota-status",[reply]))["guard_error"],value)
+            with self.assertRaises(RuntimeError):
+                self.drive("ota-reboot",[reply],size=str(size))
+            self.assertEqual(self.calls,["ota-status"])
+        with self.assertRaises(ValueError):
+            self.drive("ota-reboot",[done],size=str(size+1))
+        self.assertEqual(self.calls,[])
+
     def test_check_finish_then_reboot(self):
         for target, stage in (("bmc", 3), ("combined", 2)):
             end, done = (s.replace("stage=3", f"stage={stage}") for s in (self.end, self.done))

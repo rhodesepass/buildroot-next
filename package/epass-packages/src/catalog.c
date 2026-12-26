@@ -66,6 +66,23 @@ static void report_opensbi(json_t *fw)
     if (strlen(digest)==64) put(fw,"opensbi",digest);
 }
 
+static void import_bootinfo(json_t *fw, FILE *f)
+{
+    char line[768];
+    while (fgets(line,sizeof(line),f)) {
+        char *v = strchr(line,'=');
+        if (!v) continue;
+        *v++ = 0;
+        v[strcspn(v,"\r\n")] = 0;
+        if (!strcmp(line,"srgnboot_version") ||
+            !strcmp(line,"bmc_version") || !strcmp(line,"bmc_build") || !strcmp(line,"bmc_slot"))
+            put(fw,line,v);
+        if ((!strcmp(line,"bmc_slot_size") || !strcmp(line,"bmc_layout")) &&
+            *v && strlen(v)<=8 && !v[strspn(v,"0123456789")])
+            json_object_set_new(fw,line,json_integer(strtol(v,NULL,10)));
+    }
+}
+
 static json_t *firmware(void)
 {
     char line[768] = "", root[80] = "unknown";
@@ -81,15 +98,7 @@ static json_t *firmware(void)
     report_opensbi(fw);
     FILE *f = fopen("/proc/device-tree/chosen/srgn,bootinfo","r");
     if (f) {
-        while (fgets(line,sizeof(line),f)) {
-            char *v = strchr(line,'=');
-            if (!v) continue;
-            *v++ = 0;
-            v[strcspn(v,"\r\n")] = 0;
-            if (!strcmp(line,"srgnboot_version") ||
-                !strcmp(line,"bmc_version") || !strcmp(line,"bmc_build") || !strcmp(line,"bmc_slot"))
-                put(fw,line,v);
-        }
+        import_bootinfo(fw,f);
         fclose(f);
     }
     f = fopen("/proc/device-tree/chosen/srgn,touch-version","rb");

@@ -32,6 +32,10 @@ USB 服务、主界面和字体更新回退时，最多轮询约六秒确认服�
 
 ## 检查应用目录发布
 
+清单的 `firmware` 对象从启动信息读取 `bmc_layout` 和 `bmc_slot_size`，
+以 JSON 整数传递布局编号及槽容量（字节）。启动信息中没有这些字段时不自行推断。
+这两个值描述运行设备，固件 ZIP 中的 `esp_firmware.bmc_bytes` 描述待更新镜像的长度。
+
 在 Buildroot 源码根目录执行以下主机回归。需要 Python 3、Pillow、fakeroot、
 支持 `mkpkg` 的 apk 及 Jansson、JPEG、PNG 开发库。测试默认从
 `../packages/srgnboot` 读取 `sha256.c` 和 `sha256.h`，文件不全时尝试

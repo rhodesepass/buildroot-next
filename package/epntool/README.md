@@ -100,9 +100,14 @@ D1s NAND，写后回读 Logo，再检查正常启动实际采用的 eGON 头。
 BMC bootloader。触控由 srgnboot 按需从 BMC 获取并更新。
 `--wipe` 清除 APP data；`--scrub` 对 APP NAND 全片强制重擦并重扫坏块，隐含
 wipe，不擦除 BMC 的 NVS/storage。`--no-bmc-bl` 保留 BMC bootloader，照常更新 BMC 应用。
-`epntool flash --bmc` 可直接首刷空白 ESP。检测到分区表扇区全为 FF 时，
-工具用发布包的分区表和初始 OTA 数据安装 BMC 到 ota_0，并逐项回读。
-首刷需要 bootloader，已有分区表的设备沿用其布局和活动槽。
+首刷需要 bootloader。检测到分区表扇区全为 FF 时，工具用发布包的分区表和
+初始 OTA 数据安装 BMC 到 ota_0，并逐项回读。新表中 ota_0 位于 `0x220000`，
+ota_1 位于 `0x40000`。已有分区表的设备按实读布局和活动槽写入，普通更新保留分区表。
+
+BMC 大于 `0x180000` 字节时，组合刷写在进入维护前核对设备报告的布局和槽容量。
+已处于 FEL 或 USB 桥时无法提前核对，请先执行 `epntool flash --only bmc`，
+按实际分区表检查容量，再单独刷写系统。若旧表容量不足，停止更新，
+不要用出厂全擦代替普通升级。显式出厂重置按发布包的初始布局重新安装。
 
 在已装好系统的设备上，只通过 USB 更新 BMC 应用时，使用
 `epntool flash --via usb --only bmc --no-bmc-bl`。先追加 `--dry-run` 核对目标。
@@ -220,6 +225,11 @@ Wi-Fi 必须选择 `--ap`、`--ssid` 或 `--url`。前两种默认通过 BLE 配
 `--psk` 可能进入 shell 历史，工具不打印它。`--url` 复用设备已建立的会话，
 无需 BLE，令牌从 `BMC_TOKEN` 或隐藏输入读取；它不会自行建立 Wi-Fi 会话。
 
+无线升级 BMC 前通过 BLE `device-info` 或 Wi-Fi `GET /v1/bmc/firmware`
+核对 `bmc_layout` 和 `bmc_slot_size`。旧设备同时缺少这两个字段时，槽容量按
+`0x180000` 处理。新布局每槽 `0x1e0000` 字节，只能安装带 `EPN-LAY2` 标志的
+正式 BMC。常规工具不安装过渡固件。回执含非零 `guard_error` 时不继续提交或重启。
+
 沿用已实现的上传/END 校验/提交协议，任一失败即停止，不自动重试提交。
 各芯片不是原子事务。成功 ACK、USB 回读均不代表更新后屏幕/触摸功能验收。
 
@@ -254,10 +264,13 @@ epntool logo status --url http://192.168.4.1
 
 直接设置 PNG、JPEG 时，工具先读取设备当前的 `capacity` 并以它为编码预算。
 已有 C8 gzip 或通过 `--rgb565` 无损转换的资产按原数据核对容量。
-成功设置后返回 `source=custom` 对应的 JSON，包含压缩长度、CRC32、组合
-eGON 的总长度、校验和及可用容量。下次正常启动时，新图显示在屏幕中央，
+成功设置后返回 `source=custom` 对应的 JSON，包含压缩长度、CRC32、
+eGON 的总长度、校验和及可用容量。SC8S 首级通过 SPI0 读取开机图，eGON
+只包含首级和 BootInfo。设备启动后可从 `/proc/device-tree/chosen/srgn,boot-logo`
+读出本次所用压缩图的长度与 CRC32，均为大端 32 位整数，两项为零表示未使用自定义图片。
+SC8L 首级保留拼接图像后的 eGON 校验逻辑。下次正常启动时，新图显示在屏幕中央，
 首级在上方显示仿 BIOS 文字。`logo reset`
-清除自定义图，此时 `logo status` 中的 `source` 为 `default`。若需要原品牌
+清除自定义图，首级直接绘制默认启动界面，此时 `logo status` 中的 `source` 为 `default`。若需要原品牌
 Logo，可用上面的 `--rgb565` 命令转换后，再执行 `epntool logo set original.c8.gz`。
 `--colors` 设置普通图片的调色板色数上限。
 

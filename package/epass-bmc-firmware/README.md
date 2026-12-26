@@ -20,14 +20,17 @@ Python 依赖，全部进入 Buildroot 下载缓存。运行环境位于
 `make epass-bmc-firmware`。若触控固件也有改动，先运行
 `make ch32-touch-firmware-rebuild`，再按上述顺序更新首级和 BMC，让首级中的触控摘要与新固件一致。
 
-BMC 固件包依赖 `uopbridge`，并嵌入其生成的
-`output/images/uopbridge/d1s-recovery-spl.bin`。桥源码由 [uopbridge 配方](../uopbridge/uopbridge.mk) 锁定，
-救援首级内嵌的 `bridge-srgncity.bin` 同时安装在这个输出目录，供主机从 FEL 加载。
+[uopbridge 配方](../uopbridge/uopbridge.mk) 只需先准备 srgnboot 源码，使用其
+`boot-common` 构建 `output/images/uopbridge/bridge-srgncity.bin`。新版 srgnboot
+通过 `BRIDGE_IMAGE` 将同一份桥压缩到 `SC8S` 首级。BMC 只嵌入一份 D1s 首级。
+打包和生成发布清单时检查 `RVB1` 描述、桥入口、解压后的实际内容以及
+`recovery_bridge_sha256`。主机从 FEL 直接使用独立桥。旧版 `SC8L` 配方保留
+`d1s-recovery-spl.bin` 和 `recovery_spl_sha256` 校验，两种清单字段互斥。
+
 修改桥接或救援源码后，先执行 `make uopbridge-rebuild`，再执行
-`make epass-bmc-firmware`。恢复桥、正常首级或触控固件重新安装后，
-下一次构建 BMC 会重新嵌入镜像。安装和整包发布均核对救援首级的头部、校验和与应用内的实际内容。
-旧版 `output/images/esp/manifest.json` 缺少 `recovery_spl_sha256` 时，
-先执行一次 `make epass-bmc-firmware-rebuild`，再生成发布清单。
+`make epass-bmc-firmware`，让首级与 BMC 依次更新。改动 `boot-common` 时先
+用 `make srgnboot-rsync` 同步本地 override，再按相同顺序更新。
+升级构建配方后若已有旧输出，先重新构建桥、首级、BMC，再生成发布清单。
 
 ## 源码与维护
 
@@ -80,6 +83,23 @@ Buildroot 会将覆盖目录传给发布脚本。单独调用 `release-manifest.
 本地工程未提供整体开源许可；本包按 Proprietary 处理，禁止 legal-info
 自动重新分发。ESP-IDF 和工具链保留上游许可，不把上游许可扩展到本地代码。
 
+## 独立构建手机过渡固件
+
+在 Buildroot 源码根目录用以下命令为旧表设备生成专用清单和过渡应用。
+指定独立构建目录，不复用正式应用的 CMake 缓存。每个获准的旧表版本传一个
+`--legacy`，参数可为已核验的发布 ZIP 或 `images` 目录。允许单刷到旧槽的
+新版正式镜像也要显式列入。生成器会核对引导程序、分区表、镜像版本与 1536 KiB 上限。
+
+```sh
+python3 package/epass-bmc-firmware/build.py migration \
+    --source "${BMC_SRC:?}" --buildroot-output "${OUT:?}" --work "$OUT/build/bmc-layout-migration" \
+    --staging "${REPO:?}" --legacy "${OLD_RELEASE:?}" --jobs 8
+```
+
+先上传 `$REPO/migrations/bmc-migrate-v2-*.bin`，再发布同目录的 `v2.json`。
+手机端「设备 → 系统更新」按同机、外电和未同步擦身记录等状态检查。
+过渡固件不放进普通整包。常规构建显式关闭 `EPASS_LAYOUT_MIGRATOR`。
+
 ## 产物和烧录
 
 - `epass_bmc.bin`：ESP 应用，唯一的 ESP OTA 输入，wire target 7。
@@ -88,6 +108,11 @@ Buildroot 会将覆盖目录传给发布脚本。单独调用 `release-manifest.
 - `manifest.json` 记录各文件长度和哈希、内嵌首级的 `srgnboot_sha256`、Git 来源、SDK 锁哈希和配置哈希。
 
 主发布清单 `release-manifest.json` 核验 ESP 产物，并把 bmc 标为显式可选目标。
+新布局将 OTA 0 放在 `0x220000`，OTA 1 放在 `0x40000`，每槽 `0x1e0000` 字节。
+构建时按子类型检查初始写入地址，要求 `ota_data_initial.bin` 选中 OTA 0。
+新版 `esp/manifest.json` 和整包的 `esp_firmware` 记录整数 `bmc_layout=2`、
+`bmc_bytes`。校验依据为分区表、应用实际字节数与偏移 288 的 `EPN-LAY2` 标志。
+旧版清单保持原格式。`EPN-MIG2` 过渡固件不进入常规发布包。
 完整初始布局会写分区表和 OTA 元数据，不可当普通应用更新包使用。
 现有 USB `flasher/flash.py --esp` 仍只更新已安装设备的活动应用槽，
 默认读取本包 `esp/epass_bmc.bin`，可显式另选 bootloader。
