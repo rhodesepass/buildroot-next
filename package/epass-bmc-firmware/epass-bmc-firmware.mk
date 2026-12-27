@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-EPASS_BMC_FIRMWARE_VERSION = 0ee8b8190042cec6436ace6605a6f8b11f4a229a
+EPASS_BMC_FIRMWARE_VERSION = 3428d94f8d617131bb40972eb74832974e2f5e24
 EPASS_BMC_FIRMWARE_SITE = ssh://git@github.com/rhodesepass/bmc_fw.git
 EPASS_BMC_FIRMWARE_SITE_METHOD = git
 EPASS_BMC_FIRMWARE_LICENSE = Proprietary

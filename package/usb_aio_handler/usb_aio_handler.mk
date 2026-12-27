@@ -5,7 +5,7 @@
 ################################################################################
 
 # Pin the ePass Next device service and its matching Python host client.
-USB_AIO_HANDLER_VERSION = 7378f4e3f6f5478a48bbd533dfb31b3fe0a74845
+USB_AIO_HANDLER_VERSION = b0417d659242b9ccd97bb1c2cf809380e12fd8f2
 USB_AIO_HANDLER_SITE = https://github.com/rhodesepass/usb_aio_handler.git
 USB_AIO_HANDLER_SITE_METHOD = git
 USB_AIO_HANDLER_DEPENDENCIES =
