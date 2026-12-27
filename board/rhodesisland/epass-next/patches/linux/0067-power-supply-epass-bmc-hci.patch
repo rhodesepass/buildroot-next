@@ -1,0 +1,291 @@
+Subject: [PATCH] power: supply: epass: lease the BLE controller over SPI
+
+diff --git a/drivers/power/supply/epass_bmc.c b/drivers/power/supply/epass_bmc.c
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -28,4 +28,5 @@
+ #define BMC_FILE_POLL 6
+ #define BMC_FILE_REPLY 7
++#define BMC_HCI 10
+ #define BMC_FILE_SIZE 1952
+ #define BMC_FILE_REQUEST_MAGIC 0x32465342
+@@ -109,4 +110,6 @@
+ 	struct miscdevice files_dev;
+ 	struct miscdevice stream_dev;
++	struct miscdevice hci_dev;
++	bool hci_open;
+ 	struct spi_device *spi;
+ 	struct power_supply *psy;
+@@ -202,5 +205,6 @@
+ 	u32 epoch = bmc->epoch;
+ 	bool tcp = op == BMC_CONTROL && length >= 8 && !memcmp(payload, "net-tcp ", 8);
+-	bool file_op = op == BMC_FILE_POLL || op == BMC_FILE_REPLY || tcp;
++	bool fast = tcp || op == BMC_HCI;
++	bool file_op = op == BMC_FILE_POLL || op == BMC_FILE_REPLY || fast;
+ 	unsigned long deadline = jiffies + msecs_to_jiffies(300);
+ 	int ret, attempt;
+@@ -231,5 +235,5 @@
+ 			if (time_after_eq(jiffies, deadline))
+ 				break;
+-			if (tcp)
++			if (fast)
+ 				usleep_range(150, 300);
+ 			else
+@@ -837,4 +841,239 @@
+ }
+ 
++/* HCI is packet oriented, including the H4 type byte. The radio is leased to
++ * one host at a time. No traffic is generated until that host opens the node.
++ */
++#define BMC_HCI_HEADER 12
++#define BMC_HCI_MAX 1029
++#define BMC_HCI_COMPAT_IOCTL _IO('H', 1)
++
++enum bmc_hci_op {
++	BMC_HCI_OPEN = 1,
++	BMC_HCI_COMPAT,
++	BMC_HCI_TX,
++	BMC_HCI_RX,
++	BMC_HCI_CLOSE,
++};
++
++struct bmc_hci {
++	struct epass_bmc *bmc;
++	u32 epoch;
++	u32 session;
++	u32 tx_id;
++	u32 rx_id;
++	bool started;
++	bool failed;
++	u8 data[BMC_HCI_HEADER + BMC_HCI_MAX];
++};
++
++static bool bmc_hci_valid(const u8 *p, size_t n, bool tx)
++{
++	if (!n || n > BMC_HCI_MAX)
++		return false;
++	if (p[0] == 2)
++		return n >= 5 && n - 5 == get_unaligned_le16(p + 3);
++	if (tx)
++		return p[0] == 1 && n >= 4 && n - 4 == p[3];
++	return p[0] == 4 && n >= 3 && n - 3 == p[2];
++}
++
++/* Caller holds bmc->lock. A lost response can be retried with a fresh SPI
++ * sequence but the SAME direction-specific id. The C3 retains an RX packet
++ * until the next id, so a short user buffer never consumes the packet.
++ */
++static int bmc_hci_xfer(struct bmc_hci *hci, u8 op, size_t length)
++{
++	struct epass_bmc *bmc = hci->bmc;
++	u32 id = op == BMC_HCI_TX ? hci->tx_id : op == BMC_HCI_RX ? hci->rx_id : 0;
++	u8 *req = hci->data;
++	const u8 *resp;
++	u16 n;
++	int ret, i;
++
++	if (bmc->stopping)
++		return -ESHUTDOWN;
++	if (hci->epoch != bmc->epoch)
++		return -ESTALE;
++	if (hci->failed && op != BMC_HCI_CLOSE)
++		return -EPIPE;
++	put_unaligned_le32(hci->session, req);
++	put_unaligned_le32(id, req + 4);
++	req[8] = op;
++	req[9] = 0;
++	put_unaligned_le16(length, req + 10);
++	for (i = 0; i < 2; i++) {
++		ret = bmc_exchange_data(bmc, BMC_HCI, req, BMC_HCI_HEADER + length);
++		if (ret != -ETIMEDOUT || !id)
++			break;
++	}
++	if (ret) {
++		/* Never reuse an ambiguous TX id for different data. */
++		hci->failed = true;
++		return ret;
++	}
++	resp = bmc->rx + 96;
++	n = get_unaligned_le16(resp + 10);
++	if (memcmp(resp, req, 9) || n > BMC_HCI_MAX ||
++	    get_unaligned_le32(bmc->rx + 44) != BMC_HCI_HEADER + n ||
++	    (n && (op != BMC_HCI_RX || resp[9])))
++		goto invalid;
++	switch (resp[9]) {
++	case 0:
++		if (op == BMC_HCI_RX && !bmc_hci_valid(resp + BMC_HCI_HEADER, n, false))
++			goto invalid;
++		return n;
++	case 1:
++		return -EAGAIN;
++	case 2:
++		return -EACCES;
++	case 3:
++		hci->failed = true;
++		return -EIO;
++	case 4:
++		hci->failed = true;
++		return -ESTALE;
++	}
++invalid:
++	hci->failed = true;
++	return -EPROTO;
++}
++
++static int bmc_hci_open(struct inode *inode, struct file *file)
++{
++	struct epass_bmc *bmc = container_of(file->private_data, struct epass_bmc, hci_dev);
++	unsigned long deadline = jiffies + 5 * HZ;
++	struct bmc_hci *hci;
++	int ret;
++
++	if ((file->f_flags & O_ACCMODE) != O_RDWR)
++		return -EINVAL;
++	hci = kzalloc(sizeof(*hci), GFP_KERNEL);
++	if (!hci)
++		return -ENOMEM;
++	mutex_lock(&bmc->lock);
++	if (bmc->stopping || bmc->hci_open) {
++		ret = bmc->stopping ? -ESHUTDOWN : -EBUSY;
++		goto out;
++	}
++	ret = bmc_command(bmc, BMC_GET);
++	if (ret)
++		goto out;
++	bmc->hci_open = true;
++	hci->bmc = bmc;
++	hci->epoch = bmc->epoch;
++	hci->session = get_random_u32() ?: 1;
++	hci->tx_id = 1;
++	hci->rx_id = 1;
++	for (;;) {
++		ret = bmc_hci_xfer(hci, BMC_HCI_OPEN, 0);
++		if (ret != -EAGAIN)
++			break;
++		if (time_after_eq(jiffies, deadline) || signal_pending(current)) {
++			ret = signal_pending(current) ? -EINTR : -ETIMEDOUT;
++			break;
++		}
++		mutex_unlock(&bmc->lock);
++		msleep(20);
++		mutex_lock(&bmc->lock);
++	}
++	if (ret) {
++		bmc_hci_xfer(hci, BMC_HCI_CLOSE, 0);
++		bmc->hci_open = false;
++		goto out;
++	}
++	kref_get(&bmc->ref);
++	file->private_data = hci;
++	stream_open(inode, file);
++out:
++	mutex_unlock(&bmc->lock);
++	if (ret)
++		kfree(hci);
++	return ret;
++}
++
++static int bmc_hci_release(struct inode *inode, struct file *file)
++{
++	struct bmc_hci *hci = file->private_data;
++	struct epass_bmc *bmc = hci->bmc;
++
++	mutex_lock(&bmc->lock);
++	bmc_hci_xfer(hci, BMC_HCI_CLOSE, 0);
++	bmc->hci_open = false;
++	mutex_unlock(&bmc->lock);
++	kfree_sensitive(hci);
++	bmc_put(bmc);
++	return 0;
++}
++
++static long bmc_hci_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
++{
++	struct bmc_hci *hci = file->private_data;
++	int ret;
++
++	if (cmd != BMC_HCI_COMPAT_IOCTL)
++		return -ENOTTY;
++	mutex_lock(&hci->bmc->lock);
++	ret = hci->started ? -EBUSY : bmc_hci_xfer(hci, BMC_HCI_COMPAT, 0);
++	mutex_unlock(&hci->bmc->lock);
++	return ret;
++}
++
++static ssize_t bmc_hci_read(struct file *file, char __user *out, size_t count,
++			    loff_t *pos)
++{
++	struct bmc_hci *hci = file->private_data;
++	struct epass_bmc *bmc = hci->bmc;
++	int ret;
++
++	if (!count)
++		return 0;
++	mutex_lock(&bmc->lock);
++	hci->started = true;
++	ret = bmc_hci_xfer(hci, BMC_HCI_RX, 0);
++	if (ret > 0) {
++		if (count < ret)
++			ret = -EMSGSIZE;
++		else if (copy_to_user(out, bmc->rx + 96 + BMC_HCI_HEADER, ret))
++			ret = -EFAULT;
++		else if (!++hci->rx_id)
++			hci->rx_id = 1;
++	}
++	mutex_unlock(&bmc->lock);
++	return ret;
++}
++
++static ssize_t bmc_hci_write(struct file *file, const char __user *in, size_t count,
++			     loff_t *pos)
++{
++	struct bmc_hci *hci = file->private_data;
++	u8 *packet = hci->data + BMC_HCI_HEADER;
++	int ret;
++
++	if (!count || count > BMC_HCI_MAX)
++		return -EMSGSIZE;
++	mutex_lock(&hci->bmc->lock);
++	if (copy_from_user(packet, in, count))
++		ret = -EFAULT;
++	else if (!bmc_hci_valid(packet, count, true))
++		ret = -EINVAL;
++	else {
++		hci->started = true;
++		ret = bmc_hci_xfer(hci, BMC_HCI_TX, count);
++		if (!ret && !++hci->tx_id)
++			hci->tx_id = 1;
++	}
++	mutex_unlock(&hci->bmc->lock);
++	return ret ? ret : count;
++}
++
++static const struct file_operations bmc_hci_fops = {
++	.owner = THIS_MODULE,
++	.open = bmc_hci_open,
++	.release = bmc_hci_release,
++	.read = bmc_hci_read,
++	.write = bmc_hci_write,
++	.unlocked_ioctl = bmc_hci_ioctl,
++};
++
+ static int bmc_files_open(struct inode *inode, struct file *file)
+ {
+@@ -1433,4 +1672,17 @@
+ 	if (ret)
+ 		return ret;
++	bmc->hci_dev = (struct miscdevice) {
++		.minor = MISC_DYNAMIC_MINOR,
++		.name = "epass-bmc-hci",
++		.mode = 0600,
++		.parent = &spi->dev,
++		.fops = &bmc_hci_fops,
++	};
++	ret = misc_register(&bmc->hci_dev);
++	if (ret)
++		return ret;
++	ret = devm_add_action_or_reset(&spi->dev, bmc_files_deregister, &bmc->hci_dev);
++	if (ret)
++		return ret;
+ 	schedule_delayed_work(&bmc->poll, 0);
+ 	return 0;
