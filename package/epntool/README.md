@@ -390,6 +390,20 @@ v3 全量清单按渠道汇总，兼容条件在每个版本的 `compatibility` 
 
 应用包名从目录 ID 生成，简介和应用版本取自 `appconfig.json`。用 `--revision` 指定打包修订号。列表优先显示 `app_ver`，`package info` 和 `package list --json` 也提供用于升级比较的完整包版本 `version`。
 
+普通应用无需提供 `usb_mode`。需要在 USB 模式中注册的应用，在版本 2 的 `appconfig.json` 中增加以下成员。打包时检查声明，安装后主界面按当前选用的应用清单加载，移除应用时自动移除入口。主界面和 USB 服务都需要支持插件交接。
+
+```json
+{
+  "usb_mode": {
+    "id": "sample", "name": "示例", "description": "使用 USB 示例功能。",
+    "exclusive": true, "requires_host": true, "remember": false,
+    "hide_from_apps": true, "requires_bmc_hci": false
+  }
+}
+```
+
+应用类型为 `fg` 或 `bg`，入口需要支持 `--usb`。后两个字段可省略，默认均为 `false`。ID 使用 `[a-z][a-z0-9_-]{0,30}`，保留 `greeter`、`epass`、`mtp`、`fido`、`charge`、`none`。名称和说明分别最多 39、383 个 UTF-8 字节。开发版可用 `epntool package install usb_ble --scope app --feed output/images/apps` 安装蓝牙适配器，或用 `usb_display` 安装 USB 副屏。卸载用 `epntool package remove usb_ble --scope app` 或 `epntool package remove usb_display --scope app`。
+
 系统和应用均可免签制包。主机核对包和镜像的 SHA-256，设备用 apk-tools 3 校验文件内容。服务重启可能中断连接，重连后按任务号查询状态。
 
 ## 操作互斥
