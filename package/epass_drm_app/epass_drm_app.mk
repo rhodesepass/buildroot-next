@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-EPASS_DRM_APP_VERSION = ee8212f421651078d7d1785ec319628ac3000bed
+EPASS_DRM_APP_VERSION = 69ceacf9b4f2b9ad051565219f674528be8c2556
 EPASS_DRM_APP_SITE = $(call github,rhodesepass,drm_app_neo,$(EPASS_DRM_APP_VERSION))
 # epass-fonts: 提供 pkg-config 'epass-fonts', app 构建期据此取共享字体目录,
 # 不再自带字体 (字体由 epass-fonts 包装到 /usr/share/fonts/epass)。
@@ -33,3 +33,8 @@ define EPASS_DRM_APP_INSTALL_TARGET_CMDS
 endef
 
 $(eval $(cmake-package))
+
+# Font role paths are resolved during configuration.
+ifeq ($(BR2_PACKAGE_EPASS_DRM_APP),y)
+$(EPASS_DRM_APP_TARGET_CONFIGURE): $(EPASS_FONTS_TARGET_INSTALL_STAGING)
+endif
