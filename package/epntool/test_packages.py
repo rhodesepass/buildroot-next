@@ -9,6 +9,7 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import epntool
+from epntool_pack import package_record
 import epntool_packages as packages
 
 
@@ -30,6 +31,36 @@ class RetiredTest(unittest.TestCase):
 
 
 class StandaloneAppTest(unittest.TestCase):
+    def test_usb_mode_is_optional_and_validated_on_pack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "usb_demo"
+            app.mkdir()
+            (app / "run").touch(mode=0o755)
+            config = dict(version=2, executable={"file": "run"}, app_ver=1,
+                          uuid="aa35c554-b7b5-47e5-b5ed-bd24f4ecdf46", type="fg")
+            mode = dict(id="demo_2", name="示例", description="测试模式", exclusive=True,
+                        requires_host=True, remember=False)
+
+            def record(**updates):
+                (app / "appconfig.json").write_text(json.dumps({**config, **updates}))
+                return package_record(app, "app", 0)
+
+            # Registry data lives only in the selected manifest. No feed format change.
+            self.assertEqual(record(), record(usb_mode=mode))
+            self.assertFalse(record(type="bg", usb_mode=dict(mode, hide_from_apps=True,
+                                                              requires_bmc_hci=True))["sd"])
+            for field, bad in (("id", "epass"), ("id", "x" * 32), ("id", "1demo"), ("id", "a/b"),
+                               ("name", "蓝" * 14), ("name", "x\ny"), ("description", ""),
+                               ("exclusive", 1), ("requires_host", False), ("remember", True),
+                               ("hide_from_apps", "yes"), ("requires_bmc_hci", 0)):
+                with self.subTest(field=field, value=bad), self.assertRaisesRegex(ValueError, "usb_mode"):
+                    record(usb_mode={**mode, field: bad})
+            for invalid in (None, [], {}, {k: v for k, v in mode.items() if k != "remember"}):
+                with self.assertRaisesRegex(ValueError, "usb_mode"):
+                    record(usb_mode=invalid)
+            with self.assertRaisesRegex(ValueError, "usb_mode"):
+                record(type="fg_ext", usb_mode=mode)
+
     def test_install_file_and_feed_outside_buildroot(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(epntool, "buildroot", side_effect=AssertionError):
             feed = Path(tmp)
