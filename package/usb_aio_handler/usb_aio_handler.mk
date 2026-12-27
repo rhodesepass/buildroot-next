@@ -19,12 +19,6 @@ endif
 define USB_AIO_HANDLER_INSTALL_TARGET_CMDS
 	$(INSTALL) -D -m 0755 $(@D)/usb_aio_handler $(TARGET_DIR)/usr/sbin/usb_aio_handler
 	$(INSTALL) -D -m 0755 $(@D)/usbaioctl $(TARGET_DIR)/usr/sbin/usbaioctl
-	# package-root.py splits optional applications out of the rootfs. Older
-	# pinned handler versions do not ship a plugin manifest.
-	if test -f $(@D)/apps/usb_ble/appconfig.json; then \
-		$(INSTALL) -D -m 0755 $(@D)/usb_ble $(TARGET_DIR)/app/usb_ble/usb_ble && \
-		$(INSTALL) -D -m 0644 $(@D)/apps/usb_ble/appconfig.json $(TARGET_DIR)/app/usb_ble/appconfig.json; \
-	fi
 endef
 
 $(eval $(cmake-package))
