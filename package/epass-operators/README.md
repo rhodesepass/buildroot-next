@@ -16,7 +16,7 @@ USB 33 的请求与回复都直接携带 JSON。EFS 15 的路径固定为 `/`，
 
 ### 安装与批传
 
-1. `{"action":"begin","batch":"<32位小写十六进制>"}` 独占本批写入。上传期间每 4 秒发 `keep` 续租，结束时发 `end`；两者都带 batch。若连接中断，常驻的 `epass-operators watch` 在 20 秒租约到期后收尾。
+1. `{"action":"begin","batch":"<32位小写十六进制>"}` 独占本批写入。开始时固定当前 SD 挂载实例和素材目录。若当时无卡、不能识别挂载实例，或中途触发 `sdchange`，原批次不能在新卡上继续准备素材。同一批号重复 `begin` 不会重新选卡。收到 `ESTALE` 后请结束本批，重新核对目标卡与已发送的素材，再以新批号发送剩余项。仅使用 NAND 的批次不受换卡限制。上传期间每 4 秒发 `keep` 续租，结束时发 `end`；两者都带 batch。若连接中断，常驻的 `epass-operators watch` 在 20 秒租约到期后收尾。
 2. `{"action":"prepare","batch":"…","storage":"nand","uuid":"…"}` 返回 `stage` 和 `manifest` 两个路径。板端按 UUID 寻找替换目标，保留原目录名。新包使用 UUID 作为目录名。SD 未挂载会返回错误。
 3. 用现有 USB/EFS 分块文件操作将完整文件树写入 stage，按需创建子目录。将 `{"files":[{"path":"epconfig.json","size":123,"sha256":"…"}]}` 写入 manifest，列出所有普通文件，路径相对 stage。SHA-256 使用 64 位小写十六进制。
 4. `{"action":"commit","batch":"…","job":"<32位小写十六进制>"}` 返回同一 job。用 `{"action":"poll","job":"…"}` 查询，直到返回 `{"pending":false,"error":0,"result":{}}`。板端核对整个文件集、长度、哈希、配置 UUID 和目标挂载，再发布目录。验证失败会保留原包。下一包从 prepare 开始。

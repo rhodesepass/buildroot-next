@@ -5,7 +5,7 @@
 ################################################################################
 
 # Pin the eprv branch. F1C uses master in the same repository.
-EPASS_APPLICATIONS_VERSION = 3e33e0142ddf0289a829be894f979831233b0b08
+EPASS_APPLICATIONS_VERSION = 085bcfce99af04aefa190677e47aa862b4fd83fa
 EPASS_APPLICATIONS_SITE = $(call github,rhodesepass,epass-applications,$(EPASS_APPLICATIONS_VERSION))
 EPASS_APPLICATIONS_DEPENDENCIES = \
 	dosfstools \
@@ -45,3 +45,8 @@ define EPASS_APPLICATIONS_INSTALL_TARGET_CMDS
 endef
 
 $(eval $(cmake-package))
+
+# Font role paths are resolved during configuration.
+ifeq ($(BR2_PACKAGE_EPASS_APPLICATIONS),y)
+$(EPASS_APPLICATIONS_TARGET_CONFIGURE): $(EPASS_FONTS_TARGET_INSTALL_STAGING)
+endif

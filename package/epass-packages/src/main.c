@@ -55,7 +55,7 @@ int main(int argc, char **argv)
     if (boot || opportunistic) recover_jobs(boot);
     int rc=refresh();
     if (!rc && !strcmp(argv[1],"list")) {
-        json_auto_t *cat=read_json(CATALOG);
+        json_auto_t *cat=read_json(SNAPSHOT);
         if (!cat || json_dumpf(cat,stdout,JSON_COMPACT)) return EIO;
         puts("");
     }

@@ -15,11 +15,56 @@ HEADER = struct.Struct("<IHHIIQII")
 # rename would lose a file. The rename itself still goes to the real filesystem.
 WRAPPER = r"""
 #define _GNU_SOURCE
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
+
+/* Hold time still while testing late packets, then advance it without
+ * waiting for the normal two-minute timeout or restarting the service. */
+static int test_clock(clockid_t id, struct timespec *now)
+{
+    if (id == CLOCK_MONOTONIC && !access("freeze", F_OK)) {
+        *now = (struct timespec){.tv_sec = access("tick", F_OK) ? 10 : 12};
+        if (!access("expired", F_OK)) now->tv_sec += 120;
+        return 0;
+    }
+    return clock_gettime(id, now);
+}
+
+static int test_unlink(int dir, const char *name, int flags)
+{
+    if (!strncmp(name, "part-", 5) && !access("unlink-error", F_OK)) {
+        errno = EIO;
+        return -1;
+    }
+    if (!strncmp(name, "part-", 5) && !access("busy", F_OK)) {
+        errno = EBUSY;
+        return -1;
+    }
+    return unlinkat(dir, name, flags);
+}
+
+static int test_stat(int dir, const char *name, struct stat *st, int flags)
+{
+    if (!strncmp(name, "part-", 5) && !access("io-error", F_OK)) {
+        errno = EIO;
+        return -1;
+    }
+    return fstatat(dir, name, st, flags);
+}
+
+static FILE *test_fopen(const char *path, const char *mode)
+{
+    const char *prefix = "/proc/self/fdinfo/";
+    if (!strncmp(path, prefix, strlen(prefix)) && !access("mount-info", F_OK))
+        path = "mount-info";
+    return fopen(path, mode);
+}
 
 static int race(int src, const char *old, int dst, const char *name, unsigned flags)
 {
@@ -46,6 +91,10 @@ static int race(int src, const char *old, int dst, const char *name, unsigned fl
     return renameat2(src, old, dst, name, flags);
 }
 #undef _POSIX_C_SOURCE
+#define clock_gettime test_clock
+#define unlinkat test_unlink
+#define fstatat test_stat
+#define fopen test_fopen
 #define renameat2 race
 #include "epnfiles.c"
 """
@@ -201,6 +250,81 @@ class GuardedUploadTest(unittest.TestCase):
         self.assertEqual(self.temp.read_bytes(), b"OTHER")
         self.assertEqual(self.target.read_bytes(), b"OLD")
 
+    def test_retry_legacy_remove_without_reviving_upload(self):
+        (self.root / "freeze").touch()
+        self.start()
+        self.call(11)
+        self.call(3, data=b"PUT")
+        part, = self.stage.iterdir()
+        busy = self.root / "busy"
+        busy.touch()
+        self.call(6, error=errno.EBUSY)
+        self.call(3, data=b"LATE", error=errno.ENOENT)
+        self.call(8, offset=12, error=errno.ENOENT)
+        self.call(7, data=bytes(self.target), error=errno.ENOENT)
+        self.assertEqual(part.read_bytes(), b"PUT")
+        self.assertFalse(self.target.exists())
+        busy.unlink()
+        (self.root / "tick").touch()
+        self.call(11)
+        self.assertFalse(part.exists())
+        self.call(6)
+        self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_retry_remove_after_unlink_error(self):
+        (self.root / "freeze").touch()
+        self.start()
+        self.call(11)
+        self.call(3, data=b"PUT")
+        fault = self.root / "unlink-error"
+        fault.touch()
+        self.call(6, error=errno.EIO)
+        fault.unlink()
+        self.call(6)
+        self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_retry_expired_after_unlink_error(self):
+        (self.root / "freeze").touch()
+        self.prepare()
+        part, = self.stage.iterdir()
+        before = part.read_bytes()
+        fault = self.root / "unlink-error"
+        fault.touch()
+        (self.root / "expired").touch()
+        self.call(3, data=b"LATE", error=errno.ENOENT)
+        self.assertEqual(part.read_bytes(), before)
+        fault.unlink()
+        (self.root / "tick").touch()
+        self.call(21, error=errno.ENOENT)
+        self.assertEqual(self.target.read_bytes(), b"OLD")
+        self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_explicit_retry_after_stat_error(self):
+        (self.root / "freeze").touch()
+        self.prepare()
+        fault = self.root / "io-error"
+        fault.touch()
+        self.call(22, error=errno.EIO)
+        fault.unlink()
+        self.call(21, error=errno.ENOENT)
+        self.call(22)
+        self.assertEqual(self.target.read_bytes(), b"OLD")
+        self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_cancel_retry_preserves_replacement(self):
+        (self.root / "freeze").touch()
+        self.prepare()
+        part, = self.stage.iterdir()
+        busy = self.root / "busy"
+        busy.touch()
+        self.call(22, error=errno.EBUSY)
+        busy.unlink()
+        (self.root / "competitor").replace(part)
+        (self.root / "tick").touch()
+        self.call(21, error=errno.ENOENT)
+        self.assertEqual(self.target.read_bytes(), b"OLD")
+        self.assertEqual(part.read_bytes(), b"NEW")
+
     def test_no_directory_or_symlink(self):
         self.start()
         self.target.symlink_to(self.root)
@@ -241,6 +365,42 @@ class GuardedUploadTest(unittest.TestCase):
         self.assertLessEqual(len(list(fds.iterdir())), before + 16 * 5)
         for temp in handles[:16]:
             self.call(22, temp)
+        self.assertEqual(len(list(fds.iterdir())), before)
+
+    def test_cancellations_cannot_fill_another_mount(self):
+        (self.root / "freeze").touch()
+        mount = self.root / "mount-info"
+        mount.write_text("mnt_id: 101\n")
+        self.start()
+        self.target.write_bytes(b"OLD")
+        self.call(1, self.target)
+        fds = Path("/proc") / str(self.proc.pid) / "fd"
+        before = len(list(fds.iterdir()))
+        busy = self.root / "busy"
+        busy.touch()
+        for i in range(16):
+            temp = self.root / f".epass-upload-{i:x}"
+            self.call(20, temp, bytes(self.target))
+            self.call(22, temp, error=errno.EBUSY)
+        self.assertEqual(len(list(fds.iterdir())), before + 2 * 16)
+        self.call(11, error=errno.EBUSY)
+
+        # Model new requests on a different mount without mount privileges.
+        # Prior retries must use the pinned stage and file, never the parent.
+        mount.write_text("mnt_id: 102\n")
+        live = [self.root / f".epass-upload-{i:x}" for i in range(16, 32)]
+        for temp in live:
+            self.call(11, temp)
+        self.call(11, error=errno.ENOSPC)
+        busy.unlink()
+        (self.root / "tick").touch()
+        self.call(3, live[0], b"LIVE")
+        self.assertEqual(len(list(self.stage.iterdir())), 16)
+        self.call(11, error=errno.ENOSPC)
+        for temp in live:
+            self.call(6, temp)
+        self.assertEqual(self.target.read_bytes(), b"OLD")
+        self.assertEqual(list(self.stage.iterdir()), [])
         self.assertEqual(len(list(fds.iterdir())), before)
 
 

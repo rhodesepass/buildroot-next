@@ -2,6 +2,7 @@ import hashlib
 import importlib.util
 import json
 import struct
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -9,6 +10,8 @@ import unittest
 
 PACKAGE = Path(__file__).resolve().parents[1]
 BUILDROOT = PACKAGE.parents[1]
+sys.path.insert(0, str(BUILDROOT / "flasher/tests"))
+from firmware_fixtures import large_partition_table, unified_spl
 SCRIPT = BUILDROOT / "board/rhodesisland/epass-next/scripts/release-manifest.py"
 SPEC = importlib.util.spec_from_file_location("epass_release_manifest", SCRIPT)
 release = importlib.util.module_from_spec(SPEC)
@@ -20,15 +23,27 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def application(version, elf_hash):
-    data = bytearray(304)
+def recovery(tag=1):
+    data = bytearray(1024)
+    data[4:12] = b"eGON.BT0"
+    data[-1] = tag
+    struct.pack_into("<II", data, 12, 0x5F0A6C39, len(data))
+    struct.pack_into("<I", data, 12, sum(struct.unpack("<256I", data)) & 0xffffffff)
+    return data
+
+
+def application(version, elf_hash, embedded=None):
+    embedded = embedded or recovery()
+    data = bytearray(320 + len(embedded))
+    data[288:296] = b"EPN-LAY2"
+    data[304:-16] = embedded
     data[:2] = b"\xe9\x01"
     struct.pack_into("<H", data, 12, 5)
-    struct.pack_into("<III", data, 24, 0x3c000020, 256, 0xABCD5432)
+    struct.pack_into("<III", data, 24, 0x3c000020, 272 + len(embedded), 0xABCD5432)
     struct.pack_into("<32s32s", data, 48, version.encode(), b"epass_bmc")
     data[176:208] = bytes.fromhex(elf_hash)
     data[-1] = 0xef
-    for value in data[32:288]:
+    for value in data[32:-16]:
         data[-1] ^= value
     return data
 
@@ -40,6 +55,9 @@ class ReleaseManifestTests(unittest.TestCase):
         self.images = Path(self.temporary.name)
         self.esp = self.images / "esp"
         self.esp.mkdir()
+        self.recovery = self.images / "uopbridge/d1s-recovery-spl.bin"
+        self.recovery.parent.mkdir()
+        self.recovery.write_bytes(recovery())
         source = release.bmc_source(PACKAGE)
         elf_hash = digest(b"test ELF")
         for name in ("srgnboot.bin", "opensbi.itb", "boot.itb", "rootfs.ubi",
@@ -51,16 +69,22 @@ class ReleaseManifestTests(unittest.TestCase):
             data = ("fixture " + name).encode()
             if name == "epass_bmc.bin":
                 data = application(source["version"], elf_hash)
+            elif name == "partition-table.bin":
+                data = large_partition_table()
+            elif name == "ota_data_initial.bin":
+                data = b"\xff" * 8192
             (self.esp / name).write_bytes(data)
             artifacts[name] = {"bytes": len(data), "sha256": digest(data)}
         self.manifest = {
             "schema_version": 1, "chip": "esp32c3", "idf_version": "6.0.2",
             "source_lock_sha256": None,
+            "recovery_spl_sha256": digest(recovery()),
             "srgnboot_sha256": digest(b"srgnboot.bin"),
             "sdk_lock_sha256": digest((PACKAGE.parent / "esp-idf/esp-idf.hash").read_bytes()),
             "ota_target": "bmc", "wire_target": 7, "ota_file": "epass_bmc.bin",
             "requires_explicit_selection": True, "artifacts": artifacts,
             "app_elf_sha256": elf_hash,
+            "bmc_layout": 2, "bmc_bytes": artifacts["epass_bmc.bin"]["bytes"],
             **source,
         }
         self.write_manifest()
@@ -121,11 +145,60 @@ class ReleaseManifestTests(unittest.TestCase):
                 finally:
                     path.write_bytes(original)
 
+    def test_release_layout_fields_must_match_real_images(self):
+        for key, value in (("bmc_layout", 1), ("bmc_layout", 2.0), ("bmc_bytes", 1)):
+            with self.subTest(key=key):
+                old = self.manifest[key]
+                self.manifest[key] = value
+                self.write_manifest()
+                with self.assertRaisesRegex(ValueError, "BMC layout"):
+                    release.generate(self.images, ENABLED)
+                self.manifest[key] = old
+
     def test_changed_size_rejected(self):
         with (self.esp / "epass_bmc.bin").open("ab") as stream:
             stream.write(b"extra")
         with self.assertRaisesRegex(ValueError, "stale ESP artifact"):
             release.generate(self.images, ENABLED)
+
+    def test_unified_release_rechecks_gear_bridge(self):
+        spl, bridge = unified_spl()
+        app = application(self.manifest["version"], self.manifest["app_elf_sha256"], spl)
+        self.recovery.unlink()
+        path = self.recovery.with_name("bridge-srgncity.bin")
+        path.write_bytes(bridge)
+        (self.images / "srgnboot.bin").write_bytes(spl)
+        (self.esp / "epass_bmc.bin").write_bytes(app)
+        self.manifest["artifacts"]["epass_bmc.bin"] = {"bytes": len(app), "sha256": digest(app)}
+        self.manifest.update(bmc_bytes=len(app), srgnboot_sha256=digest(spl), recovery_bridge_sha256=digest(bridge))
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, "recovery SPL manifest"):
+            release.generate(self.images, ENABLED)
+        del self.manifest["recovery_spl_sha256"]
+        self.write_manifest()
+        self.assertEqual(release.generate(self.images, ENABLED)["esp_firmware"], self.manifest)
+        path.write_bytes(bridge + b"x")
+        self.manifest["recovery_bridge_sha256"] = digest(path.read_bytes())
+        self.write_manifest()
+        with self.assertRaisesRegex(ValueError, "bridge"):
+            release.generate(self.images, ENABLED)
+
+    def test_stale_recovery_rejected_even_with_changed_manifest(self):
+        self.recovery.write_bytes(recovery(2))
+        for recorded in (recovery(), recovery(2)):
+            self.manifest["recovery_spl_sha256"] = digest(recorded)
+            self.write_manifest()
+            with self.assertRaisesRegex(ValueError, "does not contain"):
+                release.generate(self.images, ENABLED)
+
+    def test_missing_or_incorrect_recovery_digest_rejected(self):
+        self.manifest.pop("recovery_spl_sha256")
+        for field in (None, digest(recovery(2))):
+            if field:
+                self.manifest["recovery_spl_sha256"] = field
+            self.write_manifest()
+            with self.assertRaisesRegex(ValueError, "recovery SPL manifest"):
+                release.generate(self.images, ENABLED)
 
     def test_stale_sdk_lock_rejected(self):
         for key in ("sdk_lock_sha256",):

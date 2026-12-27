@@ -3,7 +3,8 @@ import sys
 
 from fontTools.pens.t2CharStringPen import T2CharStringPen
 from fontTools.svgLib.path import parse_path
-from fontTools.ttLib import TTFont
+from fontTools.ttLib import TTFont, newTable
+from fontTools.ttLib.tables._c_m_a_p import CmapSubtable
 
 # Font Awesome Free 7.2.0 by Fonticons, Inc. (SIL OFL 1.1).
 # Unscaled bluetooth-b outline from Font-Awesome-7-Brands-Regular-400.otf.
@@ -15,7 +16,12 @@ OUTLINE = (
 
 def add_bluetooth(path):
     with TTFont(path, recalcTimestamp=False) as font:
-        if 0xF294 in font.getBestCmap():
+        # A Bluetooth-only subset can have no remaining Unicode mappings.
+        if "cmap" not in font:
+            font["cmap"] = newTable("cmap")
+            font["cmap"].tableVersion = 0
+            font["cmap"].tables = []
+        if 0xF294 in (font.getBestCmap() or {}):
             return
         if font["head"].unitsPerEm != 512:
             raise ValueError("Bluetooth outline requires 512 units per em")
@@ -29,9 +35,16 @@ def add_bluetooth(path):
         top.charset.append(name)
         font.setGlyphOrder(top.charset)
         font["hmtx"][name] = (256, -6)
-        for table in font["cmap"].tables:
-            if table.isUnicode() and table.format in (4, 12):
-                table.cmap[0xF294] = name
+        maps = [table for table in font["cmap"].tables
+                if table.isUnicode() and table.format in (4, 12)]
+        if not maps:
+            table = CmapSubtable.newSubtable(4)
+            table.platformID, table.platEncID, table.language = 3, 1, 0
+            table.cmap = {}
+            font["cmap"].tables.append(table)
+            maps.append(table)
+        for table in maps:
+            table.cmap[0xF294] = name
         font.save(path)
 
 

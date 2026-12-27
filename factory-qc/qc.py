@@ -211,13 +211,31 @@ def fel(*args, timeout=30, on_progress=None):
 
 
 def verify_kit():
-    names = set()
+    names = {}
     for line in (KIT / "SHA256SUMS").read_text().splitlines():
         digest, name = line.split("  ")
         if hashlib.sha256((KIT / name).read_bytes()).hexdigest() != digest:
             raise ValueError(f"工位包校验失败 {name}")
-        names.add(name)
+        names[name] = digest
     return names
+
+
+def installed_matches(reference, detail):
+    # Check all three observed lengths and hashes, including the flattened
+    # panel receipt. A successful return code alone describes the RAM kit.
+    lines = []
+    fields = iter(detail.split())
+    for partition in ("opensbi", "boot", "rootfs"):
+        name, length, digest = (next(fields, "") for _ in range(3))
+        if (name != partition or not re.fullmatch(r"[1-9][0-9]*", length) or
+                not re.fullmatch(r"[0-9a-f]{64}", digest)):
+            return False
+        lines.append(f"{name} {length} {digest}\n")
+        # epnbmc hashes stdin via sha256sum, whose final field is '-'.
+        marker = next(fields, "")
+        if marker not in ("-", "*-"):
+            return False
+    return next(fields, None) is None and hashlib.sha256("".join(lines).encode()).hexdigest() == reference
 
 
 def pick_usb(product):
@@ -546,6 +564,9 @@ def main():
     contents = verify_kit()
     if args.verify_installed and "installed.sha256" not in contents:
         ap.error("此 ZIP 未打包发布基准；构建时指定 EPASS_QC_REFERENCE_DIR 才能核对已安装内容")
+    if args.inputs and args.verify_installed:
+        ap.error("--inputs 仅复测输入，请单独执行 --verify-installed")
+    reference = contents["installed.sha256"] if "installed.sha256" in contents else None
     panel = not (args.auto or args.inputs or args.terminal)
     port = pick_usb("1d6b:0104" if attached else "1f3a:efe8")
     if attached:
@@ -573,7 +594,14 @@ def main():
         tmp.replace(report)
 
     def record(name, status, detail, *, measurement=None):
+        if name == "installed" and status == "PASS":
+            if not installed_matches(reference, detail):
+                status, detail = "SKIP", "安装回执与当前工位包基准不符，请使用匹配的工位包重新自检"
+            else:
+                state["installed_reference"] = reference
         entry = results.setdefault(name, {})
+        if measurement is None and (entry.get("status"), entry.get("detail")) == (status, detail):
+            return
         entry.update(status=status, detail=detail)
         if measurement is not None:
             entry["measurement"] = measurement
@@ -585,12 +613,29 @@ def main():
     def record_exit(lines):
         state["exited"] = True
         state["park"] = {}
+        diagnostics = []
+        for line in lines:
+            if not line.startswith("PARK "):
+                continue
+            detail = line.removeprefix("PARK ").removeprefix("PARK ").strip()
+            if re.fullmatch(r"STATUS [0-9]+", detail):
+                state["park_status"] = int(detail.split()[1])
+            elif detail and not detail.startswith(("C3 ", "CH32 ")):
+                diagnostics.append(detail)
+        if state.get("park_status"):
+            diagnostics.append(f"停测进程退出码 {state['park_status']}")
+        if diagnostics:
+            state["park_details"] = diagnostics
+            print(red("停测诊断：" + "；".join(diagnostics)), flush=True)
         for chip in ("C3", "CH32"):
             tag = f"PARK {chip} "
             receipt = next((line[len(tag):] for line in lines if line.startswith(tag)), "")
+            if not receipt and "timeout" in diagnostics:
+                receipt = "UNKNOWN timeout 停测超时"
             state["park"][chip] = receipt or "UNKNOWN 缺少板端静默回执"
             line = f"{chip} 退出回执：{state['park'][chip]}"
-            print(line if state["park"][chip].startswith("PASS") else red(line), flush=True)
+            ok = receipt.partition(" ")[0] in ("OK", "PASS")
+            print(line if ok else red(line), flush=True)
         save()
 
     print(f"工位 {port.name}，板号 {sid}\n报告 {report}", flush=True)
@@ -609,12 +654,19 @@ def main():
         if rc or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot_id):
             raise ValueError("RAM QC 启动标识无效")
         state["boot_id"] = boot_id
+        if args.verify_installed:
+            rc, digest = session.command("installed-reference")
+            if rc or digest != reference:
+                raise ValueError("运行中的 RAM 自检基准与当前工位包不符或无法确认，请从当前工位包重新启动自检")
+            state["installed_reference"] = reference
         if attached:
             previous = previous_run(args.report_dir, report, sid, boot_id, inputs=args.inputs or args.exit)
             if previous:
                 state["source_report"] = previous[0].name
                 if args.exit and previous[1].get("interface") != "ePass":
                     results.update(previous[1]["results"])
+                    if "installed" in results and results["installed"].get("status") == "PASS":
+                        record("installed", "PASS", results["installed"].get("detail", ""))
                     if previous[1].get("scope") == "inputs":
                         state["scope"] = "inputs"
                 else:
@@ -653,9 +705,7 @@ def main():
                     name, status, detail = fields
                     if status not in (result_status(name, 0), "FAIL", "SKIP"):
                         continue
-                    old = results.get(name, {})
-                    if (old.get("status"), old.get("detail")) != (status, detail):
-                        record(name, status, detail)
+                    record(name, status, detail)
                 if "PAGE exit" in lines:
                     record_exit(lines)
                     break
@@ -671,7 +721,9 @@ def main():
                         ("PAGE summary" in lines or "SUMMARY-DONE" in lines))
             if complete:
                 state["verdict"] = verdict(results, required)
-            elif args.exit and previous and previous[1].get("completed") and previous[1].get("interface") != "ePass":
+            elif (args.exit and previous and previous[1].get("completed") and
+                  previous[1].get("interface") != "ePass" and
+                  results.get("installed", {}).get("status") != "SKIP"):
                 state["verdict"] = previous[1]["verdict"]
                 complete = True
             state["completed"] = complete

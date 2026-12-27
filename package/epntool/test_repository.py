@@ -11,6 +11,8 @@ import zipfile
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import epntool_repository as repo
 from epntool_compat import compatibility, dependencies, matches
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "flasher/tests"))
+from firmware_fixtures import esp_firmware, large_partition_table
 
 
 class RepositoryTest(unittest.TestCase):
@@ -90,11 +92,12 @@ class RepositoryTest(unittest.TestCase):
     def test_firmware_history(self):
         archive = self.root/"system.zip"
         self.args.feed, self.args.scope = archive,None
-        def emit(version, bad=False, extra=False):
+        def emit(version, bad=False, extra=False, marker=b"", declared=None):
+            app = esp_firmware(marker=marker)
             catalog = b'{"schema":3,"platform":"srgncity","arch":"riscv64","abi":1,"platform_package":{},"items":[]}'
             header = {"board":"epass-next","platform":"srgncity", "packages":{"sha256":hashlib.sha256(catalog).hexdigest(),
                        "abi":1,"rootfs":"x","rootfs_id":"a"*64},"artifacts":{"esp/epass_bmc.bin":{
-                       "ota_target":"bmc","bytes":3,"sha256":hashlib.sha256(b"bmc").hexdigest()}}}
+                       "ota_target":"bmc","bytes":len(app),"sha256":hashlib.sha256(app).hexdigest()}}}
             header["default_ota_targets"] = ["boot", "rootfs"]
             with zipfile.ZipFile(archive,"w") as z:
                 for name, target in (("boot.itb", "boot"), ("rootfs.ubi", "rootfs")):
@@ -103,9 +106,14 @@ class RepositoryTest(unittest.TestCase):
                         ota_target=target, bytes=len(content), rootfs_id="a" * 64,
                         sha256=hashlib.sha256(content).hexdigest())
                     z.writestr(name, content)
+                if declared is not None:
+                    table=large_partition_table()
+                    header["esp_firmware"]=declared
+                    header["artifacts"]["esp/partition-table.bin"]=dict(bytes=len(table),sha256=hashlib.sha256(table).hexdigest())
+                    z.writestr("esp/partition-table.bin",table)
                 z.writestr("release-manifest.json",json.dumps(header))
                 z.writestr("packages/packages.json",catalog)
-                z.writestr("esp/epass_bmc.bin",b"bad" if bad else b"bmc")
+                z.writestr("esp/epass_bmc.bin",b"bad" if bad else app)
                 if extra:
                     z.writestr("packages/epass-display-1-r0.eppk", b"duplicate")
             self.args.release = version
@@ -119,3 +127,12 @@ class RepositoryTest(unittest.TestCase):
         history=json.loads((self.output/"manifest.json").read_bytes())["firmware"]
         self.assertEqual([r["version"] for r in history],["1.10","1.9"])
         self.assertTrue(all(set(r["targets"])=={"boot","rootfs","bmc"} for r in history))
+        self.assertTrue(all("bmc_layout" not in r and "bmc_bytes" not in r for r in history))
+        fields = dict(bmc_layout=2,bmc_bytes=len(esp_firmware(marker=b"EPN-LAY2")))
+        for marker, declaration in ((b"EPN-MIG2",fields), (b"",fields), (b"EPN-LAY2",{}),
+                                    (b"EPN-LAY2",dict(fields,bmc_bytes=1)),(b"EPN-LAY2",None)):
+            with self.assertRaises(ValueError):
+                emit("2",marker=marker,declared=declaration)
+        emit("2",marker=b"EPN-LAY2",declared=fields)
+        last=json.loads((self.output/"manifest.json").read_bytes())["firmware"][0]
+        self.assertEqual({k:last[k] for k in fields},fields)

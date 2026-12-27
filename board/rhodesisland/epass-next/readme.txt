@@ -53,28 +53,43 @@ BMC 在松键消抖完成时仍未收到通知就取消本次开机。srgnboot �
 epass-remote-disp 安装 /usr/bin/epass-remote-disp 和
 /usr/share/epass-remote-disp/drivers.iso。插入 USB 后由主程序的
 USB 模式选单启动 --usb。应用列表的「无线副屏」启动 --wifi。
-手机管理器通过 BLE 请求启动 --wifi-managed，管理热点关闭后自动退出。
+手机管理器通过 BLE 请求启动 --wifi-managed。请一起升级 BMC、epnfiles
+和副屏接收器。文件服务先让接收器预留当前管理热点，成功后才退出主界面。
+交接只在 6 秒内有效且只能使用一次。热点切换、关闭或等待超时时，
+返回主界面重新发起。USB 副屏和独立 --wifi 入口不需要这个交接。
 Windows EXE 由 host-upx 压缩，原厂驱动作为独立 RCDATA 资源内置。
 设备端直接向 CD-ROM LUN 提供 ISO，无需在 D1s 上展开到 tmpfs 或数据卷。
 ISO 根目录包含 epass-cast.exe、epass-cast 和 README.md。
 
-R0.5 可替换 C8 开机图（2026-11-30）
+无线副屏走 BMC 的 SPI 文件通道。若上一笔 DATA 的回复丢失，BMC 会沿用
+原序号重发。内核仅在同一条流内核对最近一笔 DATA。序号、长度和内容均
+相同时，驱动重发应答并保留当前读取位置。同号不同内容或长度返回 EPROTO。
+验证时让接收端先读完该段，再触发同号重发，确认接收字节数与源流一致。
+此修复随 Linux 内核部署，无需同时更新 BMC 或副屏应用。
+
+R0.5 可替换 C8 开机图
 ---------------------------------
 发布构建把板级 logo/boot-logo-480.rgb565.gz 转成独立的 boot-logo.c8.gz。
-epntool flash 默认经 USB 把它写入 ESP 的 boot_logo A/B 槽，写后回读，
-并在 APP 恢复时核对 SRAM 中的 eGON 长度和 checksum。--only logo 单独
-更新此分区，--no-logo 保留已有图。更新 BMC 应用仍须显式选择 --bmc。
+epntool flash 默认经 USB 把它写入 ESP 的 boot_logo 分区，写后回读，
+并在 APP 恢复时核对 eGON 长度和 checksum。SC8S 首级还会核对
+/proc/device-tree/chosen/srgn,boot-logo 中本次实际取图的长度和 CRC32。
+--only logo 单独更新此图，--no-logo 保留已有图。更新 BMC 应用须显式选择 --bmc。
 
-ESP 的 0x320000..0x39ffff 为启动图区域。上位机通过鉴权 Wi-Fi API 写入一个
+新版 ESP 在 0x30000 保留一份 64 KiB 启动图，0x2f000 单独存放校验记录。
+擦身记录位于 0x12000..0x2efff，两个 1920 KiB 应用槽按子类型选取。
+ota_0 在 0x220000，ota_1 在 0x40000。旧表沿用 0x320000..0x39ffff 的双图布局。
+上位机通过鉴权 Wi-Fi API 写入一个
 gzip 成员，最大 65,536 字节。解压内容依次为 256 项小端不透明 ARGB8888
 调色板和 480×480（230,400 字节）C8 索引。srgnboot 按 1:1 在 720×1280 面板中央绘制。
-原 BOE 图已裁去纯黑外沿，品牌图仍占面板中央 360×358。更新写非活动槽，回读校验，最后提交记录。
-记录缓存组合 eGON 的长度、32 位累加和及对应固件身份。BMC 按页从当前
-srgnboot 和所选资产响应 SPI0，D1s 复用 BootROM 已经放入 SRAM 的压缩图。
+原 BOE 图已裁去纯黑外沿，品牌图仍占面板中央 360×358。更新时回读校验，最后提交记录。
+SC8S 首级只把程序和 BootInfo 放进 BootROM 读取的 eGON，正常开机时由
+srgnboot 主动经 SPI0 从 BMC 取图到 DDR。自定义图容量固定为 64 KiB。
+兼容 SC8L 的工具保留旧路径，按首级和压缩图的组合长度及校验和验证启动头。
+两种首级都使用同一份图片记录，切换固件时无需重写有效的压缩图。
 
 首级和 NAND 的设备树 FIT 都不携带原开机图。Logo 为空或解压校验失败时，
-首级绘制自带的 BIOS 启动画面，旧全屏资产留在原槽。栈从 0x3e000
-起预留 8 KiB；打包时检查实际 ELF 的 BSS、资产尾部、1 KiB 对齐后的镜像
+首级直接绘制默认启动界面。新版写图中断后也可能显示该界面。栈从 0x3e000
+起预留 8 KiB。打包时检查实际 ELF 的 BSS、压缩数据尾部、1 KiB 对齐后的镜像
 长度和 BROM 最后一次 2 KiB 页读的边界。
 
 CLUT 在 0x43a00c00，C8 像素从 0x43a01000 开始，行距为 720 字节。
@@ -90,8 +105,11 @@ framebuffer 节点描述。sun8i-mixer 从保留区读入实际调色板，硬�
 
 srgncity 正常启动和维护
 ---------------------------
-Buildroot 的 srgnboot 包生成 output/images/srgnboot.bin，uopbridge 包生成 USB 桥和
-齿轮救援镜像。ESP 应用内嵌正常首级和救援镜像。正常上电时 D1s BootROM
+Buildroot 准备 srgnboot 源码后，uopbridge 使用其中的 boot-common 构建 USB 桥。
+新版 srgnboot 的 BRIDGE_IMAGE 指向 output/images/uopbridge/bridge-srgncity.bin。
+SC8S 的 output/images/srgnboot.bin 内嵌压缩桥，BMC 只携带这一份 D1s 首级，
+按 BootInfo 选择正常、关机充电或齿轮救援。原生 FEL 可独立进入。
+旧版 SC8L 构建仍提供 d1s-recovery-spl.bin。正常上电时 D1s BootROM
 从 SPI0 读取 eGON，srgnboot 检查 BMC 更新状态，使用 eGON 中的 bootinfo，
 按 srgncity 的固定配置点亮 BOE 面板。首级从 BMC 按需读取 CH32 固件，核验后更新触控。
 再从 boot 分区加载 fdt-srgncity，将 BMC NVS 中的型号写入设备树根节点 model，
@@ -297,10 +315,10 @@ and this option converts them with the kernel's built-in UTF-8 path.
 iocharset stays at the default iso8859-1. `-t vfat` keeps those options from
 being offered to msdos, which rejects them.
 
-Nothing starts an MTP daemon, but the overlay still carries umtprd config:
-usb_aio_handler has umtp-responder built into its mtp function, and that
-function copies /etc/umtprd/umtprd_{sd,nosd}.conf over umtprd.conf before it
-loads, picking by whether /sd is actually mounted. The two differ only in
+usb_aio_handler embeds umtp-responder and loads /etc/umtprd/umtprd_sd.conf
+or /etc/umtprd/umtprd_nosd.conf directly at the start of each MTP session.
+The session pins the selected SD mount. After changing cards, reconnect
+and start a new session to select the new mount. The two files differ only in
 whether the card's directories are exported. Both cut the transfer buffers
 from the stock 64K/64K/1M to 16K/16K/64K, which is what 64MB of DRAM affords.
 

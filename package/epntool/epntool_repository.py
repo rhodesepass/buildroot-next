@@ -1,4 +1,5 @@
 """Export immutable artifacts and a versioned static ePass repository."""
+import fcntl
 import hashlib
 import io
 import json
@@ -78,7 +79,7 @@ def verify_package(pkg, row):
 
 
 def add_firmware(root, manifest, archive, version):
-    from epntool_packages import release_catalog, verify_system_images
+    from epntool_packages import bmc_release_fields, release_catalog, verify_system_images
     if not version or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
         raise ValueError("请用 --release 指定数字发布版本，例如 2026.12.13.1")
     payload = archive.read_bytes()
@@ -104,16 +105,27 @@ def add_firmware(root, manifest, archive, version):
                    compatibility=compatibility(dict(platforms=[index["platform"]], arch=[index["arch"]]), firmware=True),
                    linux=data.get("linux_version", ""), bmc=data.get("esp_firmware", {}).get("version", ""),
                    touch=data.get("touch_firmware", {}).get("firmware_version", ""), targets=targets,
-                   artifact=put(root, "firmware", "zip", payload))
+                   **bmc_release_fields(z, data), artifact=put(root, "firmware", "zip", payload))
     add_version(manifest["firmware"], row, lambda v: tuple(map(int, v.split("."))))
 
 
 def export(args, images):
-    from epntool_packages import bundle, feed_items
     root = args.output
     if not root or not re.fullmatch(r"[a-z][a-z0-9-]{0,31}", args.channel):
         raise ValueError("需要 --output 目录和有效的 --channel")
     root.mkdir(parents=True, exist_ok=True)
+    # manifest.json itself is replaced. Lock the stable directory inode from
+    # the first read through conflict checks and the final atomic publication.
+    fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        _export_locked(args, images, root)
+    finally:
+        os.close(fd)
+
+
+def _export_locked(args, images, root):
+    from epntool_packages import bundle, feed_items
     path = root / "manifest.json"
     header = dict(schema=SCHEMA, channel=args.channel)
     doc = json.loads(path.read_bytes()) if path.exists() else dict(header, packages=[], firmware=[])

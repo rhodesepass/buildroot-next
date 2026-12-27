@@ -17,12 +17,15 @@ from pathlib import Path
 FIT_SPEC = importlib.util.spec_from_file_location("boot_fit", Path(__file__).with_name("boot_fit.py"))
 boot_fit = importlib.util.module_from_spec(FIT_SPEC)
 FIT_SPEC.loader.exec_module(boot_fit)
+ESP_SPEC = importlib.util.spec_from_file_location("esp_ota", Path(__file__).with_name("esp_ota.py"))
+esp = importlib.util.module_from_spec(ESP_SPEC)
+ESP_SPEC.loader.exec_module(esp)
 
 MAGIC = 0x31555042
 UUID = '6e40000{}-b5a3-f393-e0a9-e50e24dcca9e'
 CONTROL, UPLOAD, STATUS = (UUID.format(n) for n in (4, 6, 7))
 TARGETS = {'boot': 1, 'rootfs': 2, 'opensbi': 3, 'verify': 5, 'bmc': 7}
-LIMITS = {1: 10 << 20, 2: 28 << 20, 3: 1 << 20, 5: 32 << 20, 7: 0x180000}
+LIMITS = {1: 10 << 20, 2: 28 << 20, 3: 1 << 20, 5: 32 << 20, 7: esp.layout.LARGE_LIMIT}
 
 
 def frame(op, session, seq, offset=0, payload=b''):
@@ -57,8 +60,8 @@ def validate_image(data, target):
         raise ValueError('镜像为空或超出目标大小限制')
     if target == 2 and len(data) % (128 << 10):
         raise ValueError('rootfs UBI 镜像必须按 128 KiB 对齐')
-    if target == 7 and (len(data) < 288 or data[0] != 0xe9):
-        raise ValueError('bmc 必须是至少 288 字节、首字节为 0xe9 的 ESP app 镜像')
+    if target == 7:
+        esp.validate_image(data)
 
 
 def image_frames(data, target, session):
@@ -102,6 +105,10 @@ class Uploader:
                 raise RuntimeError(reply)
             await asyncio.sleep(.1)
         raise TimeoutError('控制命令回复超时')
+
+    async def check_bmc(self, data):
+        info = json.loads(await self.control('device-info'))
+        esp.layout.validate_reported_target(data, info)
 
     async def bmc_staged(self):
         fields = (await self.control('ota-status')).split()
@@ -277,12 +284,13 @@ class HttpUploader(Uploader):
             raise RuntimeError('BMC 已提交或暂存状态未知，请先核对设备状态')
         return info['staged']
 
+    async def check_bmc(self, data):
+        info = json.loads(await self.request('GET', '/v1/bmc/firmware'))
+        esp.layout.validate_reported_target(data, info)
+
     async def stage_bmc(self, data):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location('esp_ota', Path(__file__).with_name('esp_ota.py'))
-        esp = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(esp)
         info = await asyncio.to_thread(esp.request_json, self.firmware_url, self.token, timeout=self.timeout)
+        esp.layout.validate_reported_target(data, info)
         slot = info.get('running_partition')
         if (slot not in ('ota_0', 'ota_1') or info.get('boot_partition') != slot
                 or info.get('staged') is not False or info.get('committed') is not False):
@@ -419,6 +427,7 @@ class HttpUploader(Uploader):
 async def update_transaction(uploader, args, images):
     bmc = [(data, target) for data, target in images if target == 7]
     other = [(data, target) for data, target in images if target != 7]
+    session = None
     nand_command = 'ota'
     nand_only = not bmc and images[0][1] != 5
     if nand_only and await uploader.bmc_staged():
@@ -430,6 +439,7 @@ async def update_transaction(uploader, args, images):
         if not other and isinstance(uploader, HttpUploader):
             await uploader.stage_bmc(data)
             continue
+        await uploader.check_bmc(data)
         reply = await uploader.control('ota-bmc')
         await uploader.wait_stage(3)
         session = await uploader.upload(data, target)
@@ -440,11 +450,23 @@ async def update_transaction(uploader, args, images):
         await uploader.control(nand_command)
         await uploader.wait_stage(2)
         for data, target in other:
-            await uploader.upload(data, target)
+            session = await uploader.upload(data, target)
     if images[0][1] != 5:
         if nand_only and await uploader.bmc_staged():
             raise RuntimeError('设备出现本轮未选择的 BMC 暂存，停止提交')
-        await uploader.control('ota-finish')
+        # For combined transfers the final END belongs to the last NAND image.
+        destination = ('combined' if other else 'bmc') if bmc else 'system'
+        if session:
+            peer = getattr(getattr(uploader, 'client', None), 'device_id', None) or getattr(args, 'device_id', None)
+            identity = f'--device-id {peer} ' if peer else ''
+            print(f'请保存本轮 END 回执 {identity}--target {destination} --session {session} --size {len(data)}',
+                  flush=True)
+        try:
+            await uploader.control('ota-finish')
+        except Exception as error:
+            check = ('请用 epntool ota-status 核对原设备和 END 回执，必要时用 ota-finish 确认同一会话'
+                     if session else '请用原 Wi-Fi 会话查询 ESP 运行槽、暂存和提交状态')
+            raise RuntimeError(f'提交结果未知（{error}）。{check}，不要重新上传') from error
         if args.boot:
             if bmc:
                 try:
@@ -457,7 +479,12 @@ async def update_transaction(uploader, args, images):
             else:
                 await uploader.control('boot')
         else:
-            print('全部更新已提交；通过 ' + ('ota-reboot 命令重启 ESP' if bmc else 'boot 命令启动系统'))
+            if bmc and session:
+                print('已提交待重启。用 epntool ota-status 查询原设备，再用 epntool ota-reboot 加本轮 END 回执重启')
+            elif bmc:
+                print('已提交待重启。请用原 Wi-Fi 会话查询 ESP 固件状态并重启')
+            else:
+                print('全部更新已提交，可通过 boot 命令启动系统')
 
 def load_images(args):
     selected = []
@@ -517,6 +544,7 @@ async def run(args):
     wants_wifi = getattr(args, 'wifi_sta', None) is not None or getattr(args, 'wifi_ap', False)
     if wants_wifi:
         async with open_ble(args) as client:
+            args.device_id = getattr(client, 'device_id', None)
             url, token = await provision_wifi(client, args)
     if url:
         token = token or getpass.getpass('Wi-Fi 会话令牌：')

@@ -32,6 +32,20 @@ class LockTest(unittest.TestCase):
 
 
 class UsbTest(unittest.TestCase):
+    def test_verify_streamed_logo_by_device_tree_crc(self):
+        args = SimpleNamespace(only=[], dry_run=False)
+        receipt = {"gzip_len": 65536, "egon_len": 0x12000, "egon_checksum": 0xf1234567, "spi_logo_crc32": 0x12345678}
+        header = "0xF12345C8\n0x00012000\n0\n0x53384353"
+        with tempfile.TemporaryDirectory() as directory, patch.object(device, "UsbSession") as constructor:
+            session = constructor.return_value.__enter__.return_value
+            session.command.side_effect = [header, "97 0", "0 1 0 0 18 52 86 120"]
+            device.verify_system(args, Path(directory), logo_result=receipt)
+            self.assertIn("srgn,boot-logo", session.command.call_args_list[-1].args[0])
+            for bad in ("", "0 0 0 0 0 0 0 0", "0 1 0 0 18 52 86 121", "0 0 1 0 18 52 86 120"):
+                session.command.side_effect = [header, "97 0", bad]
+                with self.assertRaisesRegex(RuntimeError, "CRC32"):
+                    device.verify_system(args, Path(directory), logo_result=receipt)
+
     def test_reject_multiple_usb_devices_before_open(self):
         module = Mock()
         module.usb.core.find.return_value = [Mock(), Mock()]

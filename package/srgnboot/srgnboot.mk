@@ -4,17 +4,18 @@
 #
 ################################################################################
 
-SRGNBOOT_VERSION = bf4802cb82ff42def3ce1008a38c5f5acb0a9c11
+SRGNBOOT_VERSION = cc8f53ea8579e46dbec59553b3585b65be08d82f
 SRGNBOOT_SITE = ssh://git@github.com/rhodesepass/srgnboot.git
 SRGNBOOT_SITE_METHOD = git
 SRGNBOOT_OVERRIDE_SRCDIR_RSYNC_EXCLUSIONS = --exclude='/build/' --exclude='__pycache__/'
-SRGNBOOT_DEPENDENCIES = toolchain host-python3 host-dtc libzlib ch32-touch-firmware
+SRGNBOOT_DEPENDENCIES = toolchain host-python3 host-dtc libzlib ch32-touch-firmware uopbridge
 SRGNBOOT_INSTALL_TARGET = NO
 SRGNBOOT_INSTALL_IMAGES = YES
 
 define SRGNBOOT_BUILD_CMDS
 	$(TARGET_MAKE_ENV) $(MAKE) -C $(@D) CROSS_COMPILE="$(TARGET_CROSS)" \
 		IMAGES_DIR="$(BINARIES_DIR)" HOST_DIR="$(HOST_DIR)" PYTHON="$(HOST_DIR)/bin/python3" \
+		BRIDGE_IMAGE="$(BINARIES_DIR)/uopbridge/bridge-srgncity.bin" \
 		ZLIB_DIR="$(LIBZLIB_DIR)" LIBFDT_DIR="$(HOST_DTC_DIR)/libfdt"
 	$(TARGET_CC) -march=rv64imac_zicsr_zifencei -mabi=lp64 -mcmodel=medany -Os \
 		-ffreestanding -fno-builtin -fno-stack-protector -fno-pic -ffunction-sections \
@@ -31,3 +32,9 @@ define SRGNBOOT_INSTALL_IMAGES_CMDS
 endef
 
 $(eval $(generic-package))
+
+# Refresh the embedded payloads even when only those packages were rebuilt.
+ifeq ($(BR2_PACKAGE_SRGNBOOT),y)
+.SECONDEXPANSION:
+$(SRGNBOOT_TARGET_BUILD): $$(UOPBRIDGE_TARGET_INSTALL_IMAGES) $$(CH32_TOUCH_FIRMWARE_TARGET_INSTALL_IMAGES)
+endif

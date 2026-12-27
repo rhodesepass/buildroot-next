@@ -12,18 +12,78 @@ import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import zlib
 
 
 TABLE_ADDRESS = 0x8000
 SECTOR_SIZE = 0x1000
+FLASH_SIZE = 4 << 20
 LOGO_BASE = 0x320000
 LOGO_SPAN = 0x80000
+LOGO_META = 0x2F000
+LEGACY_SLOTS = {0: (0x20000, 0x180000), 1: (0x1A0000, 0x180000)}
+LARGE_SLOTS = {0: (0x220000, 0x1E0000), 1: (0x40000, 0x1E0000)}
+COMMON_DATA = {
+    b"nvs": (2, 0x9000, 0x6000),
+    b"otadata": (0, 0xF000, 0x2000),
+    b"phy_init": (1, 0x11000, 0x1000),
+}
+LEGACY_DATA = {**COMMON_DATA, b"storage": (0x82, 0x3A0000, 0x60000)}
+LARGE_DATA = {
+    **COMMON_DATA,
+    b"storage": (0x82, 0x12000, 0x1D000),
+    b"logo_meta": (0x42, LOGO_META, SECTOR_SIZE),
+    b"boot_logo": (0x41, 0x30000, 0x10000),
+}
 # Prefix of boot_logo.c's logo_record_t. Its CRC follows this packed prefix.
 LOGO_RECORD = struct.Struct("<9I32s")
 LOGO_MAGIC = 0x314C3843
 LOGO_MAX = 65536
 U32 = 0xFFFFFFFF
+LAYOUT_MARKER = b"EPN-LAY2"
+MIGRATION_MARKER = b"EPN-MIG2"
+LEGACY_LIMIT = LEGACY_SLOTS[0][1]
+LARGE_LIMIT = LARGE_SLOTS[0][1]
+
+
+def validate_app_target(data, layout):
+    if data[288:296] == MIGRATION_MARKER:
+        raise ValueError("过渡固件不能通过常规刷写或 OTA 安装")
+    if layout == 2:
+        if data[288:296] != LAYOUT_MARKER:
+            raise ValueError("新版分区表不支持旧版 BMC 固件")
+    elif layout != 1:
+        raise ValueError("无法识别 BMC 分区布局")
+    if len(data) > (LARGE_LIMIT if layout == 2 else LEGACY_LIMIT):
+        raise ValueError("BMC application exceeds an OTA slot")
+
+
+def validate_reported_target(data, info):
+    if not isinstance(info, dict) or info.get("bmc_migration", 0) != 0:
+        raise ValueError("BMC 状态无效或处于迁移中，停止更新")
+    # Earlier devices predate both fields. A partial reply is not a layout.
+    if "bmc_layout" not in info and "bmc_slot_size" not in info:
+        layout = 1
+    else:
+        layout, size = info.get("bmc_layout"), info.get("bmc_slot_size")
+        if (type(layout) is not int or type(size) is not int or
+                (layout, size) not in ((1, LEGACY_LIMIT), (2, LARGE_LIMIT))):
+            raise ValueError("BMC 分区布局与槽容量不匹配，停止更新")
+    validate_app_target(data, layout)
+
+
+def release_bmc_fields(table, app):
+    if not 32 <= len(table) <= SECTOR_SIZE or len(table) % 32:
+        raise ValueError("Invalid ESP partition table size")
+    slots, _ = parse_layout(table.ljust(SECTOR_SIZE, b"\xff"))
+    layout = 2 if slots == LARGE_SLOTS else 1
+    validate_app_target(app, layout)
+    if layout == 1:
+        if app[288:296] == LAYOUT_MARKER:
+            raise ValueError("新版 BMC 发布包必须包含新版分区表")
+        return {}
+    return {"bmc_layout": 2, "bmc_bytes": len(app)}
 
 
 def validate_firmware(path, *, role=None, data=None):
@@ -61,6 +121,10 @@ def validate_firmware(path, *, role=None, data=None):
             raise ValueError(f"{path}: ESP image SHA256 mismatch")
     ram, length = struct.unpack_from("<II", data, 24)
     if role == "app":
+        if data[288:296] == MIGRATION_MARKER:
+            raise ValueError("过渡固件不能通过常规刷写或 OTA 安装")
+        if len(data) > LARGE_LIMIT:
+            raise ValueError("BMC application exceeds an OTA slot")
         if (not 0x3C000000 <= ram < 0x3C800000 or not 256 <= length <= 0x3C800000 - ram or
                 struct.unpack_from("<I", data, 32)[0] != 0xABCD5432 or
                 data[80:112] != b"epass_bmc".ljust(32, b"\0")):
@@ -79,16 +143,18 @@ def validate_model(value):
     return value
 
 
-def parse_layout(table, *, check_logo=False, capacity=0x100000000, with_nvs=False):
+def parse_layout(table, *, check_logo=False, capacity=FLASH_SIZE, with_nvs=False):
+    """Validate the whole map even when writing only an app or an NVS word."""
     if len(table) != SECTOR_SIZE:
         raise ValueError("Incomplete ESP partition table")
     partitions = []
     slots = {}
-    ota = None
-    nvs = None
+    data = {}
     for pos in range(0, len(table), 32):
         record = table[pos:pos + 32]
         if record == b"\xff" * 32:
+            if table[pos:] != b"\xff" * (len(table) - pos):
+                raise ValueError("Unexpected records after ESP partition table end")
             break
         magic = struct.unpack_from("<H", record)[0]
         if magic == 0xEBEB:
@@ -102,37 +168,35 @@ def parse_layout(table, *, check_logo=False, capacity=0x100000000, with_nvs=Fals
         _, kind, subtype, address, size, label, flags = struct.unpack("<HBBII16sI", record)
         if not size or address < TABLE_ADDRESS + SECTOR_SIZE or address % SECTOR_SIZE or size % SECTOR_SIZE:
             raise ValueError("Invalid ESP partition alignment or size")
-        if address + size > capacity:
+        if address + size > min(capacity, FLASH_SIZE):
             raise ValueError("ESP partition exceeds flash capacity")
         for start, length in partitions:
             if address < start + length and start < address + size:
                 raise ValueError("Overlapping ESP partitions")
         partitions.append((address, size))
-        label = label.partition(b"\x00")[0]
-        if with_nvs and label == b"nvs":
-            if nvs is not None or (kind, subtype, flags) != (1, 2, 0) or not 3 * SECTOR_SIZE <= size <= 4 << 20:
-                raise ValueError("需要唯一、可写且未加密的默认 NVS 分区")
-            nvs = (address, size)
-        if check_logo:
-            intersects = address < LOGO_BASE + LOGO_SPAN and LOGO_BASE < address + size
-            if intersects or label in (b"boot_logo", b"d1s_spl"):
-                if (address != LOGO_BASE or size != LOGO_SPAN or flags or kind != 1 or
-                        (subtype, label) not in ((0x41, b"boot_logo"), (0x40, b"d1s_spl"))):
-                    raise ValueError("ESP partition conflicts with the boot-logo area")
+        label = label.rstrip(b"\x00")
+        if flags:
+            raise ValueError("ESP partition flags conflict with the supported layout")
         if kind == 0:
-            if subtype not in (0x10, 0x11) or subtype - 0x10 in slots or address % 0x10000:
-                raise ValueError("Expected exactly two aligned ESP OTA app partitions")
-            slots[subtype - 0x10] = (address, size)
-        elif kind == 1 and subtype == 0:
-            if ota is not None or size != 2 * SECTOR_SIZE:
-                raise ValueError("Expected one 8192-byte otadata partition")
-            ota = (address, size)
-    if set(slots) != {0, 1} or ota is None:
-        raise ValueError("Missing ESP OTA app partitions or otadata")
+            # OTA1 precedes OTA0 in the large-slot table. IDF selects by subtype.
+            slot = subtype - 0x10
+            if slot not in (0, 1) or slot in slots or label != f"ota_{slot}".encode():
+                raise ValueError("Invalid ESP OTA app partition")
+            slots[slot] = (address, size)
+        elif kind == 1 and label not in data:
+            data[label] = (subtype, address, size)
+        else:
+            raise ValueError("Unknown or duplicate ESP partition")
+    if slots == LEGACY_SLOTS:
+        valid = data in (LEGACY_DATA, {**LEGACY_DATA, b"boot_logo": (0x41, LOGO_BASE, LOGO_SPAN)},
+                         {**LEGACY_DATA, b"d1s_spl": (0x40, LOGO_BASE, LOGO_SPAN)})
+    else:
+        valid = slots == LARGE_SLOTS and data == LARGE_DATA
+    if not valid:
+        raise ValueError("ESP partition map conflicts with the supported OTA and boot-logo layouts")
+    ota = data[b"otadata"][1:]
     if with_nvs:
-        if nvs is None:
-            raise ValueError("分区表缺少默认 NVS 分区")
-        return slots, ota, nvs
+        return slots, ota, data[b"nvs"][1:]
     return slots, ota
 
 
@@ -182,6 +246,7 @@ def prepare_images(slots, slot, app, bootloader=None, validated=None):
     data = validated[0] if validated is not None else validate_firmware(app, role="app")
     if not 0 < len(data) <= capacity:
         raise ValueError("ESP application is empty or exceeds active partition capacity")
+    validate_app_target(data, 2 if slots == LARGE_SLOTS else 1)
     images = [(address, Path(app), data)]
     if bootloader is not None:
         data = validated[1] if validated is not None else validate_firmware(bootloader, role="bootloader")
@@ -208,6 +273,18 @@ def factory_layout(bootloader, *, check_logo):
     return table, slots, ota, metadata_path, metadata
 
 
+def startup_layout(bootloader, *, check_logo, required=False):
+    """An existing device can supply its own layout, a blank one cannot."""
+    if not bootloader:
+        return None
+    for name in ("partition-table.bin", "ota_data_initial.bin"):
+        if not Path(bootloader).with_name(name).is_file():
+            if required:
+                raise FileNotFoundError(f"ESP 首刷缺少 {name}")
+            return None
+    return factory_layout(bootloader, check_logo=check_logo)
+
+
 def logo_for_app(app, logo):
     firmware, base = active_boot_info(lambda pos, n: app[pos:pos + n], len(app))
     logo_record(0, logo, firmware, base)
@@ -227,17 +304,45 @@ def word_sum(data):
     return sum(value for (value,) in struct.iter_unpack("<I", padded)) & U32
 
 
+class BootInfo(NamedTuple):
+    length: int
+    checksum: int
+    limit: int
+    spi_logo: bool = False
+
+
+def recovery_bridge(data):
+    magic, offset, size, unpacked = struct.unpack_from("<4sIII", data, 0x40)
+    if (magic != b"RVB1" or offset < 0x380 or size < 18 or offset + size > len(data)
+            or not 36 <= unpacked <= 32768):
+        raise ValueError("Invalid srgnboot recovery bridge bounds")
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    try:
+        bridge = decoder.decompress(data[offset:offset + size], unpacked + 1)
+    except zlib.error as exc:
+        raise ValueError("Invalid srgnboot recovery bridge gzip") from exc
+    if (not decoder.eof or decoder.unused_data or len(bridge) != unpacked
+            or bridge[12:20] != b"EPBRG001" or bridge[24:28] != b"WEB1"
+            or bridge[32:36] != b"RSC1" or bridge[28] != 0x6f):
+        raise ValueError("Invalid srgnboot recovery bridge")
+    return bridge
+
+
 def base_info(data):
     if len(data) < 96 or data[4:12] != b"eGON.BT0":
         raise ValueError("Missing srgnboot eGON header")
     checksum, length = struct.unpack_from("<II", data, 12)
     signature, append, limit, attached = struct.unpack_from("<4sIII", data, 48)
-    if (signature != b"SC8L" or length != len(data) or append != length or attached or
+    if (signature not in (b"SC8L", b"SC8S") or length != len(data) or append != length or attached or
             length % 1024 or limit % 1024 or not 2048 <= length <= limit <= 0x1E000):
-        raise ValueError("Invalid srgnboot SC8L image layout")
+        raise ValueError("Invalid srgnboot image layout")
     if (word_sum(data) - checksum + 0x5F0A6C39) & U32 != checksum:
         raise ValueError("Invalid srgnboot eGON checksum")
-    return length, checksum, limit
+    if signature == b"SC8S":
+        if limit != 0x1e000 or data[0x78:0x80] != struct.pack("<4sI", b"BI01", 768) or any(data[0x80:0x380]):
+            raise ValueError("Invalid srgnboot BootInfo")
+        recovery_bridge(data)
+    return BootInfo(length, checksum, limit, signature == b"SC8S")
 
 
 def validate_logo(path, srgnboot_path):
@@ -251,8 +356,8 @@ def validate_logo(path, srgnboot_path):
     data = module.read_asset(path)
     if srgnboot_path is None:
         raise ValueError("--boot-logo requires --srgnboot")
-    length, _, limit = base_info(Path(srgnboot_path).read_bytes())
-    if length + len(data) > limit:
+    base = base_info(Path(srgnboot_path).read_bytes())
+    if not base.spi_logo and base.length + len(data) > base.limit:
         raise ValueError("Logo exceeds release srgnboot SRAM capacity")
     return data
 
@@ -277,7 +382,7 @@ def active_boot_info(read, capacity):
             raise ValueError("Active BMC does not contain a compatible srgnboot; update it with --bmc")
         start = magic + 8
         pos = magic - 4
-        if pos < 0 or pos + 96 > size or drom[pos + 48:pos + 52] != b"SC8L":
+        if pos < 0 or pos + 96 > size or drom[pos + 48:pos + 52] not in (b"SC8L", b"SC8S"):
             continue
         length = struct.unpack_from("<I", drom, pos + 16)[0]
         if 2048 <= length <= 0x1E000 and pos + length <= size:
@@ -285,17 +390,18 @@ def active_boot_info(read, capacity):
 
 
 def logo_record(generation, data, firmware, base):
-    length, checksum, limit = base
-    total = (length + len(data) + 1023) & ~1023
+    length, checksum, limit, spi_logo = BootInfo(*base)
+    total = length if spi_logo else (length + len(data) + 1023) & ~1023
     if not 0 < len(data) <= LOGO_MAX or total > limit:
         raise ValueError("Logo exceeds active srgnboot SRAM capacity")
     addend = word_sum(data)
-    combined = (checksum + total - length + len(data) + addend) & U32
+    combined = checksum if spi_logo else (checksum + total - length + len(data) + addend) & U32
     body = LOGO_RECORD.pack(LOGO_MAGIC, generation, len(data), zlib.crc32(data),
                             addend, length, checksum, total, combined, firmware)
-    return body + struct.pack("<I", zlib.crc32(body)), {
-        "gzip_len": len(data), "egon_len": total, "egon_checksum": combined,
-    }
+    receipt = {"gzip_len": len(data), "egon_len": total, "egon_checksum": combined}
+    if spi_logo:
+        receipt["spi_logo_crc32"] = zlib.crc32(data)
+    return body + struct.pack("<I", zlib.crc32(body)), receipt
 
 
 def newest_logo(records):
@@ -327,7 +433,7 @@ def program_word(esp, address, value, label):
 
 
 def commit_logo_magic(esp, address):
-    if address not in (LOGO_BASE, LOGO_BASE + LOGO_SPAN // 2):
+    if address not in (LOGO_BASE, LOGO_BASE + LOGO_SPAN // 2, LOGO_META):
         raise ValueError("Invalid ESP Logo bank address")
     program_word(esp, address, LOGO_MAGIC, "Logo commit")
 
@@ -409,8 +515,13 @@ def clear_ota_pending(esp, read_flash, table):
     print("已清除 ota_pending，NVS 回读校验通过", flush=True)
 
 
-def write_logo(esp, read_flash, write_flash, data, firmware, base):
-    banks = (LOGO_BASE, LOGO_BASE + LOGO_SPAN // 2)
+def write_logo(esp, read_flash, write_flash, data, firmware, base, *, slots):
+    if slots == LEGACY_SLOTS:
+        banks = (LOGO_BASE, LOGO_BASE + LOGO_SPAN // 2)
+    elif slots == LARGE_SLOTS:
+        banks = (LOGO_META,)
+    else:
+        raise ValueError("Unknown ESP Logo layout")
     records = [read_flash(esp, addr, LOGO_RECORD.size + 4, no_progress=True) for addr in banks]
     active, seq = newest_logo(records)
     record, result = logo_record(seq, data, firmware, base)
@@ -419,15 +530,24 @@ def write_logo(esp, read_flash, write_flash, data, firmware, base):
         if previous == data:
             print(f"LOGO_VERIFIED bank={active} generation={seq} unchanged", flush=True)
             return result
-    bank = 0 if active is None else active ^ 1
+    bank = 0 if active is None or len(banks) == 1 else active ^ 1
     seq = (seq + 1) & U32
     record, result = logo_record(seq, data, firmware, base)
     pending = b"\xff" * 4 + record[4:]
     addr = banks[bank]
-    write_flash(esp, [(addr, pending), (addr + SECTOR_SIZE, data)],
-                flash_mode="keep", flash_freq="keep", flash_size="keep", compress=True)
+    options = dict(flash_mode="keep", flash_freq="keep", flash_size="keep", compress=True)
+    if len(banks) == 1:
+        # A torn payload must never appear under a committed single-bank header.
+        if records[0][:4] == struct.pack("<I", LOGO_MAGIC):
+            program_word(esp, addr, 0, "Logo invalidation")
+            verify_image(esp, read_flash, addr, bytes(4))
+        write_flash(esp, [(addr + SECTOR_SIZE, data)], **options)
+        verify_image(esp, read_flash, addr + SECTOR_SIZE, data)
+        write_flash(esp, [(addr, pending)], **options)
+    else:
+        write_flash(esp, [(addr, pending), (addr + SECTOR_SIZE, data)], **options)
+        verify_image(esp, read_flash, addr + SECTOR_SIZE, data)
     verify_image(esp, read_flash, addr, pending)
-    verify_image(esp, read_flash, addr + SECTOR_SIZE, data)
     commit_logo_magic(esp, addr)
     verify_image(esp, read_flash, addr, record)
     print(f"LOGO_VERIFIED bank={bank} generation={seq} {len(data)} B SHA256={hashlib.sha256(data).hexdigest()}", flush=True)
@@ -462,13 +582,14 @@ def flash(args):
                  validate_firmware(args.bootloader, role="bootloader") if args.bootloader is not None else None)
     if validated[1] is not None and len(validated[1]) > TABLE_ADDRESS:
         raise ValueError("ESP bootloader would overwrite the partition table")
+    startup = startup_layout(args.bootloader, check_logo=logo is not None,
+                             required=bool(factory_port or model is not None))
     if factory_port:
         if not (args.app and args.bootloader and logo_path):
             raise ValueError("ESP 全片擦写需要应用、bootloader 和发布 Logo")
         if args.connect_mode != "no-reset" or args.after != "no-reset":
             raise ValueError("ESP 全片擦写须使用 USB 桥控制复位")
-        table, slots, (ota_address, _), metadata_path, metadata = factory_layout(
-            args.bootloader, check_logo=True)
+        table, slots, (ota_address, _), metadata_path, metadata = startup
         images = prepare_images(slots, 0, args.app, args.bootloader, validated)
         firmware, base = logo_for_app(validated[0], logo)
         if model is not None:
@@ -477,6 +598,9 @@ def flash(args):
     from esptool.targets.esp32c3 import ESP32C3ROM
 
     esp = ESP32C3ROM(args.port, 115200)
+    entered = False
+    write_stage = None
+    generation = None
     try:
         if factory_port or usb_bridge:
             from flash import bridge_control, bridge_device, bridge_serial_device
@@ -485,7 +609,10 @@ def flash(args):
             if (port is None or (factory_port and port.name != factory_port)
                     or (location and port.name != location) or bridge_serial_device(args.port) != port.resolve()):
                 raise ValueError("ESP 烧录串口与选定的 USB 桥不匹配")
+            if usb_bridge:
+                generation = (port / "devnum").read_text().strip()
             bridge_control(port, 0x53, 0x4550, 3)
+            entered = True
             time.sleep(0.2)
         esp.connect(mode=args.connect_mode)
         esp = esp.run_stub()
@@ -499,10 +626,11 @@ def flash(args):
 
             size = detect_flash_size(esp)
             capacity = flash_size_bytes(size) if size else 0
-            if capacity < LOGO_BASE + LOGO_SPAN or esp.secure_download_mode:
+            if capacity < FLASH_SIZE or esp.secure_download_mode:
                 raise ValueError("ESP NOR 容量不足或 ROM 下载模式受限")
             _, (_, ota_size) = parse_layout(table, check_logo=True, capacity=capacity)
             print("ESP NOR 全片擦除", flush=True)
+            write_stage = "NOR 擦除"
             erase_flash(esp)
             slot, app_addr = 0, slots[0][0]
             initialize = True
@@ -512,7 +640,9 @@ def flash(args):
             if initialize:
                 if not args.app or not args.bootloader:
                     raise ValueError("空白 ESP 需要 --bmc 和 bootloader 才能首刷")
-                table, metadata_path, metadata = initial_layout(args.bootloader)
+                if startup is None:
+                    raise ValueError("空白 ESP 需要已校验的 partition-table.bin 和 ota_data_initial.bin")
+                table, _, _, metadata_path, metadata = startup
                 print("ESP 分区表为空，按工厂布局初始化", flush=True)
             slots, (ota_address, ota_size) = parse_layout(table, check_logo=logo is not None)
             if not initialize:
@@ -532,8 +662,8 @@ def flash(args):
             from esptool.cmds import detect_flash_size
             from esptool.util import flash_size_bytes
             size = detect_flash_size(esp)
-            if not size or flash_size_bytes(size) < LOGO_BASE + LOGO_SPAN or esp.get_flash_encryption_enabled():
-                raise ValueError("Logo requires an unencrypted ESP NOR with space for both Logo banks")
+            if not size or flash_size_bytes(size) < FLASH_SIZE or esp.get_flash_encryption_enabled():
+                raise ValueError("Logo requires an unencrypted ESP NOR of at least 4 MiB")
             if args.app:
                 firmware, base = active_boot_info(lambda pos, n: validated[0][pos:pos + n], len(validated[0]))
             else:
@@ -543,28 +673,39 @@ def flash(args):
         print(f"ESP active ota_{slot} @ {app_addr:#x}", flush=True)
         # Pass the captured bytes so verification cannot race a rebuilt image file.
         if images:
+            write_stage = "固件写入"
             write_flash(esp, [(address, data) for address, _, data in images],
                         flash_mode="keep", flash_freq="keep", flash_size="keep", compress=True)
         for address, path, expected in images:
+            write_stage = f"{path.name} 回读"
             verify_image(esp, read_flash, address, expected)
             print(f"READBACK_OK {address:#x} {path.name} {len(expected)} SHA256={hashlib.sha256(expected).hexdigest()}", flush=True)
         if initialize:
             # An interrupted first install can retry while the table is still erased.
+            write_stage = "首刷分区表写入"
             write_flash(esp, [(TABLE_ADDRESS, table)], flash_mode="keep", flash_freq="keep",
                         flash_size="keep", compress=True)
+            write_stage = "首刷分区表回读"
             verify_image(esp, read_flash, TABLE_ADDRESS, table)
         if logo is not None:
-            result = write_logo(esp, read_flash, write_flash, logo, firmware, base)
+            write_stage = "开机图写入或回读"
+            result = write_logo(esp, read_flash, write_flash, logo, firmware, base, slots=slots)
+        if write_stage:
+            write_stage = "OTA 数据和分区表回读"
         if read_flash(esp, ota_address, ota_size, no_progress=True) != metadata:
             raise ValueError("ESP OTA metadata changed during flashing")
         if read_flash(esp, TABLE_ADDRESS, SECTOR_SIZE, no_progress=True) != table:
             raise ValueError("ESP partition table changed during flashing")
         if usb_bridge:
-            if bridge_device() != port or bridge_serial_device(args.port) != port.resolve():
+            if (bridge_device() != port or bridge_serial_device(args.port) != port.resolve() or
+                    (port / "devnum").read_text().strip() != generation):
                 raise ValueError("USB 桥设备位置已变化，停止 ESP 复位")
             if clear_pending and not initialize:
+                write_stage = "升级保护检查或回读"
                 clear_ota_pending(esp, read_flash, table)
+            write_stage = "复位请求"
             bridge_control(port, 0x53, 0x4550, 2)
+            entered = False
         elif args.after == "hard-reset":
             esp.hard_reset()
         if getattr(args, "logo_result", None):
@@ -574,6 +715,24 @@ def flash(args):
             if getattr(args, "model_result", None):
                 args.model_result.write_text(model, encoding="ascii")
         print(f"ESP VERIFIED; after={args.after}", flush=True)
+    except BaseException:
+        if usb_bridge and entered:
+            if write_stage is None:
+                # A failed connect or baud change still leaves the C3 in ROM.
+                # Only the original, continuously present bridge may reset it.
+                try:
+                    if (bridge_device() != port or bridge_serial_device(args.port) != port.resolve() or
+                            (port / "devnum").read_text().strip() != generation):
+                        raise ValueError("原 USB 桥已变化")
+                    bridge_control(port, 0x53, 0x4550, 2)
+                    print("ESP 尚未写入，已请求原桥恢复正常启动，待确认重新枚举", file=sys.stderr)
+                except Exception as error:
+                    print(f"ESP 尚未写入，无法确认恢复启动（{error}），请检查原 USB 桥", file=sys.stderr)
+            elif write_stage == "复位请求":
+                print("ESP 已回读，复位未确认，请检查原端口和运行版本", file=sys.stderr)
+            else:
+                print(f"ESP 在{write_stage}阶段失败，内容未确认，保留维护状态，请通过原桥修复", file=sys.stderr)
+        raise
     finally:
         esp._port.close()
 

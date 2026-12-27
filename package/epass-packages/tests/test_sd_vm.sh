@@ -6,8 +6,7 @@ kernel=$(realpath "$KERNEL_IMAGE")
 here=$(cd "$(dirname "$0")" && pwd)
 br=$(realpath "$here/../../..")
 host="$br/output/host"
-srgnboot="$br/../packages/srgnboot"
-[ -d "$srgnboot" ] || srgnboot="$br/../srgnboot"
+srgnboot=$(python3 "$here/installer_sources.py")
 wk=$(mktemp -d)
 trap 'rm -r -- "$wk"' EXIT
 cd "$wk"

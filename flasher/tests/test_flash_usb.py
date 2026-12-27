@@ -86,7 +86,7 @@ class UsbTest(unittest.TestCase):
                 patch.object(flash, "bridge_control", side_effect=finish) as control, \
                 patch.object(flash.time, "sleep"), patch("builtins.print"):
             flash.finish_fel(port, self.images, 2, bridge)
-        probe.assert_called_once_with()
+        self.assertEqual(probe.call_count, 2)
         self.assertEqual([call.args[0] for call in run.call_args_list],
                          [["xfel", "write", "0x20000", str(bridge)], ["xfel", "exec", "0x20000"]])
         control.assert_called_once()
@@ -254,6 +254,28 @@ class UsbTest(unittest.TestCase):
                 flash.make_mailbox(1, flags, path, self.images, stages, bad)
         with self.assertRaises(ValueError):
             flash.make_mailbox(1, flags | flash.FLAG_COLD_BOOT, path, self.images, stages, bridge)
+
+    def test_fel_reentry_checks_chip_even_at_the_same_location(self):
+        port = self.images / "1-2"
+        port.mkdir()
+        generation = port / "devnum"
+        generation.write_text("7\n")
+        with patch.object(flash, "USB_DEVICES", self.images), \
+                patch.object(flash, "usb_id", side_effect=lambda p: flash.FEL_USB_ID if p == port else None), \
+                patch.object(flash, "usb_accessible", return_value=True), \
+                patch.object(flash, "d1_fel_present", return_value=False) as probe:
+            with self.assertRaisesRegex(RuntimeError, "D1/F133"):
+                flash.wait_for_fel(1, expected=port)
+            probe.return_value = True
+            self.assertEqual(flash.wait_for_fel(1, expected=port), (port, "7"))
+            generation.write_text("8")
+            with self.assertRaisesRegex(RuntimeError, "重新枚举"):
+                flash.check_fel(port, "7")
+            probe.side_effect = lambda: generation.write_text("9")
+            with self.assertRaisesRegex(RuntimeError, "探测期间"):
+                flash.check_fel(port, "8")
+            with self.assertRaisesRegex(RuntimeError, "位置"):
+                flash.wait_for_fel(1, expected=self.images / "1-3")
 
     def test_dfu_generation_is_pinned_without_listing_other_usb_devices(self):
         port = self.images / "1-3"

@@ -1,0 +1,72 @@
+Subject: [PATCH] spi: sun6i: fail the transfer on a clock transition error
+
+diff --git a/drivers/spi/spi-sun6i.c b/drivers/spi/spi-sun6i.c
+index c73ef85..33f8b5d 100644
+--- a/drivers/spi/spi-sun6i.c
++++ b/drivers/spi/spi-sun6i.c
+@@ -215,11 +215,12 @@ static size_t sun6i_spi_max_transfer_size(struct spi_device *spi)
+ 	return SUN6I_MAX_XFER_SIZE - 1;
+ }
+
+-static unsigned int sun6i_spi_setup_clock(struct spi_device *spi,
++static int sun6i_spi_setup_clock(struct spi_device *spi,
+ 					  unsigned int speed_hz)
+ {
+ 	struct sun6i_spi *sspi = spi_controller_get_devdata(spi->controller);
+ 	unsigned int effective_speed_hz;
++	int ret;
+ 	u32 reg;
+
+ 	if (sspi->cfg->has_clk_ctl) {
+@@ -228,7 +229,9 @@ static unsigned int sun6i_spi_setup_clock(struct spi_device *spi,
+
+ 		/* Ensure that we have a parent clock fast enough */
+ 		if (mclk_rate < (2 * speed_hz)) {
+-			clk_set_rate(sspi->mclk, 2 * speed_hz);
++			ret = clk_set_rate(sspi->mclk, 2 * speed_hz);
++			if (ret)
++				return ret;
+ 			mclk_rate = clk_get_rate(sspi->mclk);
+ 		}
+
+@@ -260,8 +263,14 @@ static unsigned int sun6i_spi_setup_clock(struct spi_device *spi,
+ 		sun6i_spi_write(sspi, SUN6I_CLK_CTL_REG, reg);
+ 	} else {
+ 		if (speed_hz != sspi->cached_speed_hz) {
+-			clk_set_rate(sspi->mclk, speed_hz);
++			/* A failed transition can also invalidate the previous rate. */
++			sspi->cached_speed_hz = 0;
++			ret = clk_set_rate(sspi->mclk, speed_hz);
++			if (ret)
++				return ret;
+ 			sspi->cached_effective_hz = clk_get_rate(sspi->mclk);
++			if (!sspi->cached_effective_hz)
++				return -EIO;
+ 			sspi->cached_speed_hz = speed_hz;
+ 		}
+ 		effective_speed_hz = sspi->cached_effective_hz;
+@@ -461,7 +470,11 @@ static int sun6i_spi_transfer_one(struct spi_controller *host,
+
+ 	sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg);
+
+-	tfr->effective_speed_hz = sun6i_spi_setup_clock(spi, tfr->speed_hz);
++	ret = sun6i_spi_setup_clock(spi, tfr->speed_hz);
++	if (ret < 0)
++		return ret;
++	tfr->effective_speed_hz = ret;
++	ret = 0;
+
+ 	/* Finally enable the bus - doing so before might raise SCK to HIGH */
+ 	reg = sun6i_spi_read(sspi, SUN6I_GBL_CTL_REG);
+@@ -653,7 +666,10 @@ static int sun6i_spi_exec_op_once(struct spi_mem *mem,
+
+ 	sun6i_spi_write(sspi, SUN6I_TFR_CTL_REG, reg);
+
+-	sun6i_spi_setup_clock(spi, speed_hz);
++	ret = sun6i_spi_setup_clock(spi, speed_hz);
++	if (ret < 0)
++		return ret;
++	ret = 0;
+
+ 	/* Finally enable the bus - doing so before might raise SCK to HIGH */
+ 	reg = sun6i_spi_read(sspi, SUN6I_GBL_CTL_REG);

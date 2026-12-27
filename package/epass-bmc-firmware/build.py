@@ -11,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import tempfile
+import zipfile
 
 
 def digest(path):
@@ -139,23 +140,37 @@ def build(args):
     work.mkdir(exist_ok=True)
     if "source_tree_sha256" in identity:
         (work / "bmc-source.json").unlink(missing_ok=True)
-    shutil.copyfile(source / "sdkconfig", work / "sdkconfig")
-    sdk = args.sdk.resolve()
-    env = build_environment(sdk)
-    python = sdk / "venv/bin/python"
-    subprocess.run([args.cmake, "-S", str(source), "-B", str(work), "-G", "Ninja",
-                    f"-DCMAKE_MAKE_PROGRAM={args.ninja}", f"-DPYTHON={python}",
-                    "-DIDF_TARGET=esp32c3", f"-DSDKCONFIG={work / 'sdkconfig'}",
-                    f"-DSDKCONFIG_DEFAULTS={source / 'sdkconfig.defaults'}",
-                    f"-DPROJECT_VER={identity['version']}", "-DPYTHON_DEPS_CHECKED=1",
-                    f"-DEPASS_UOPBRIDGE_IMAGE={args.uopbridge_image.resolve()}",
-                    f"-DEPASS_SRGNBOOT_IMAGE={args.srgnboot_image.resolve()}"],
-                   env=env, check=True)
-    subprocess.run([args.cmake, "--build", str(work), "--parallel", str(args.jobs)], env=env, check=True)
+    compile_image(args, source, work, identity["version"])
     if "source_tree_sha256" in identity:
         if source_identity(args) != identity:
             raise ValueError("BMC override changed during build")
         (work / "bmc-source.json").write_text(json.dumps(identity, sort_keys=True))
+
+
+def compile_image(args, source, work, version, *, migrator=False):
+    if migrator:
+        # Flash verification runs on the main task before the radio starts.
+        config = (source / "sdkconfig").read_text()
+        for key in ("ESP_MAIN_TASK_STACK_SIZE", "MAIN_TASK_STACK_SIZE"):
+            config = re.sub(rf"(?m)^CONFIG_{key}=\d+$", f"CONFIG_{key}=8192", config)
+        (work / "sdkconfig").write_text(config)
+    else:
+        shutil.copyfile(source / "sdkconfig", work / "sdkconfig")
+    sdk = args.sdk.resolve()
+    env = build_environment(sdk)
+    python = sdk / "venv/bin/python"
+    recovery = args.uopbridge_image or args.srgnboot_image.parent / "uopbridge/d1s-recovery-spl.bin"
+    combined = args.srgnboot_image.read_bytes()[48:52] == b"SC8S"
+    subprocess.run([args.cmake, "-S", str(source), "-B", str(work), "-G", "Ninja",
+                    f"-DCMAKE_MAKE_PROGRAM={args.ninja}", f"-DPYTHON={python}",
+                    "-DIDF_TARGET=esp32c3", f"-DSDKCONFIG={work / 'sdkconfig'}",
+                    f"-DSDKCONFIG_DEFAULTS={source / 'sdkconfig.defaults'}",
+                    f"-DPROJECT_VER={version}", "-DPYTHON_DEPS_CHECKED=1",
+                    f"-DEPASS_LAYOUT_MIGRATOR={'ON' if migrator else 'OFF'}",
+                    f"-DEPASS_UOPBRIDGE_IMAGE={'' if combined else recovery.resolve()}",
+                    f"-DEPASS_SRGNBOOT_IMAGE={args.srgnboot_image.resolve()}"],
+                   env=env, check=True)
+    subprocess.run([args.cmake, "--build", str(work), "--parallel", str(args.jobs)], env=env, check=True)
 
 
 def load_module(name, path):
@@ -172,6 +187,37 @@ def validate_app(path, version, elf_hash):
     if app[48:80] != version.encode("ascii").ljust(32, b"\0") or app[176:208].hex() != elf_hash:
         raise ValueError("BMC application descriptor version or ELF digest mismatch")
     return app
+
+
+def layout_fields(directory, app):
+    helper = load_module("esp_image_check", Path(__file__).resolve().parents[2] / "flasher/flash_esp.py")
+    table = (directory / "partition-table.bin").read_bytes()
+    fields = helper.release_bmc_fields(table, app)
+    if helper.active_slot((directory / "ota_data_initial.bin").read_bytes()) != 0:
+        raise ValueError("Initial OTA metadata must select ota_0")
+    return fields
+
+
+def recovery_fields(images, app):
+    spl = (images / "srgnboot.bin").read_bytes()
+    if spl[48:52] == b"SC8S":
+        helper = load_module("esp_image_check", Path(__file__).resolve().parents[2] / "flasher/flash_esp.py")
+        helper.base_info(spl)
+        bridge = helper.recovery_bridge(spl)
+        if spl not in app or bridge != (images / "uopbridge/bridge-srgncity.bin").read_bytes():
+            raise ValueError("BMC unified srgnboot and recovery bridge do not match the current build")
+        return {"recovery_bridge_sha256": hashlib.sha256(bridge).hexdigest()}
+
+    data = (images / "uopbridge/d1s-recovery-spl.bin").read_bytes()
+    if (not 0x400 <= len(data) <= 0x20000 or len(data) % 0x400 or
+            data[4:12] != b"eGON.BT0" or struct.unpack_from("<I", data, 16)[0] != len(data)):
+        raise ValueError("invalid uopbridge recovery SPL header")
+    words = struct.unpack(f"<{len(data) // 4}I", data)
+    if (sum(words) - words[3] + 0x5F0A6C39) & 0xffffffff != words[3]:
+        raise ValueError("invalid uopbridge recovery SPL checksum")
+    if data not in app:
+        raise ValueError("BMC app does not contain the current uopbridge recovery SPL")
+    return {"recovery_spl_sha256": hashlib.sha256(data).hexdigest()}
 
 
 def prepare_install(args, output):
@@ -200,6 +246,7 @@ def prepare_install(args, output):
             srgnboot[4:12] != b"eGON.BT0" or struct.unpack_from("<I", srgnboot, 16)[0] != len(srgnboot)
             or srgnboot not in app):
         raise ValueError("BMC app does not contain the current srgnboot image")
+    recovery = recovery_fields(images, app)
     touch = (images / "ch32-touch.bin").read_bytes()
     touch_hash = hashlib.sha256(touch).digest()
     if (not touch or touch not in app or touch_hash not in srgnboot):
@@ -209,10 +256,9 @@ def prepare_install(args, output):
         raise ValueError("ESP bootloader overlaps partition table")
     table = (output / "partition-table.bin").read_bytes().ljust(4096, b"\xff")
     slots, (ota_offset, ota_size) = helper.parse_layout(table)
-    if (output / "epass_bmc.bin").stat().st_size > min(size for _, size in slots.values()):
-        raise ValueError("BMC application exceeds an OTA slot")
     if (output / "ota_data_initial.bin").stat().st_size != ota_size:
         raise ValueError("Initial OTA metadata has unexpected size")
+    fields = layout_fields(output, app)
     layout = json.loads((build_dir / "flasher_args.json").read_text())
     built_files = {built: name for name, built in files.items()}
     flash_files = {address: built_files[path] for address, path in layout["flash_files"].items()}
@@ -228,12 +274,13 @@ def prepare_install(args, output):
         path = output / name
         artifacts[name] = {"bytes": path.stat().st_size, "sha256": digest(path)}
     manifest = {"schema_version": 1, "chip": "esp32c3", "idf_version": "6.0.2",
-                **identity, "source_lock_sha256": source_hash, "app_elf_sha256": elf_hash,
+                **identity, **fields, "source_lock_sha256": source_hash, "app_elf_sha256": elf_hash,
                 "sdk_lock_sha256": digest(args.sdk_lock),
                 "sdkconfig_sha256": digest(build_dir / "sdkconfig"),
                 "ota_target": "bmc", "wire_target": 7, "ota_file": "epass_bmc.bin",
                 "touch_sha256": touch_hash.hex(),
                 "touch_version": struct.unpack_from("<I", touch, len(touch)-8)[0],
+                **recovery,
                 "srgnboot_sha256": hashlib.sha256(srgnboot).hexdigest(),
                 "requires_explicit_selection": True, "artifacts": artifacts}
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
@@ -254,15 +301,98 @@ def install(args):
         (output / "d1s_spl.bin").unlink(missing_ok=True)
 
 
+OLD_LOADER = "d03b10649c5b2abb65761cd9fdeff91f4517efa7baf7995dfdf74423207adc29"
+OLD_TABLE = "93440517a2e5c2bcde8cc3ee3be0cae3ec27e50995a566018b45b7c38f06d2b8"
+NEW_TABLE = "2f945b340086c49e7ca216687a970f81b59b91bbe722b35c806d7907c73696d9"
+
+
+def legacy_version(path, helper):
+    def check(read):
+        table = hashlib.sha256(read("esp/partition-table.bin")).hexdigest()
+        if (hashlib.sha256(read("esp/bootloader.bin")).hexdigest() != OLD_LOADER or
+                table not in (OLD_TABLE, NEW_TABLE)):
+            raise ValueError(f"Unsupported legacy bootloader or partition table: {path}")
+        app = helper.validate_firmware(path, data=read("esp/epass_bmc.bin"), role="app")
+        # A small v2 application can be installed over USB without changing the device table.
+        if (table == NEW_TABLE) != (app[288:296] == b"EPN-LAY2"):
+            raise ValueError(f"Application and bundled partition table disagree: {path}")
+        version = app[48:80].split(b"\0", 1)[0].decode("ascii")
+        if len(app) > 0x180000 or not re.fullmatch("br-[0-9a-f]{12}", version):
+            raise ValueError(f"Not a pinned legacy build: {path}")
+        return version
+    if path.is_dir():
+        return check(lambda name: (path / name).read_bytes())
+    with zipfile.ZipFile(path) as archive:
+        return check(archive.read)
+
+
+def migration(args):
+    helper = load_module("esp_image_check", Path(__file__).resolve().parents[2] / "flasher/flash_esp.py")
+    versions = sorted({legacy_version(path, helper) for path in args.legacy})
+    source, work = args.source.resolve(), args.work.resolve()
+    if work.is_relative_to(source) or args.staging.resolve().is_relative_to(source):
+        raise ValueError("Build and stage the migration outside the BMC source tree")
+    work.mkdir(parents=True, exist_ok=True)
+    out = args.buildroot_output.resolve()
+    args.sdk = out / "host/opt/esp-idf"
+    args.ninja = out / "host/bin/ninja"
+    args.srgnboot_image = out / "images/srgnboot.bin"
+    args.uopbridge_image = None
+    inputs = [args.srgnboot_image, out / "images/ch32-touch.bin"]
+    recovery = "bridge-srgncity.bin" if args.srgnboot_image.read_bytes()[48:52] == b"SC8S" else "d1s-recovery-spl.bin"
+
+    def fingerprint():
+        key = tree_digest(source) + digest(out / "images/uopbridge" / recovery) + "".join(map(digest, inputs))
+        return hashlib.sha256(key.encode()).hexdigest()
+
+    stamp = fingerprint()
+    version = "mig2-" + stamp[:16]
+    compile_image(args, source, work, version, migrator=True)
+    app = helper.validate_firmware(work / "epass_bmc.bin")
+    table = (work / "partition_table/partition-table.bin").read_bytes()
+    if stamp != fingerprint():
+        raise ValueError("BMC migration source or payload changed during the build")
+    recovery_fields(out / "images", app)
+    if (digest(work / "bootloader/bootloader.bin") != OLD_LOADER or
+            hashlib.sha256(table).hexdigest() != NEW_TABLE or table not in app or
+            not 296 <= len(app) <= 0x180000 or app[288:296] != b"EPN-MIG2" or
+            app[48:80] != version.encode().ljust(32, b"\0") or
+            app[80:112] != b"epass_bmc".ljust(32, b"\0") or
+            app[176:208].hex() != digest(work / "epass_bmc.elf") or
+            any(path.read_bytes() not in app for path in inputs)):
+        raise ValueError("Invalid migration application, source, layout or bootloader")
+    sha = hashlib.sha256(app).hexdigest()
+    name = f"bmc-migrate-v2-{sha}.bin"
+    manifest = dict(schema=1, platform="srgncity", to=2, versions=versions,
+                    bridge=dict(path=name, bytes=len(app), sha256=sha, version=version))
+    manifest["from"] = 1
+    dest = args.staging.resolve() / "migrations"
+    dest.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=dest) as directory:
+        tmp = Path(directory)
+        (tmp / name).write_bytes(app)
+        (tmp / "v2.json").write_text(json.dumps(manifest, indent=2, sort_keys=True) + "\n")
+        (tmp / name).replace(dest / name)
+        (tmp / "v2.json").replace(dest / "v2.json")
+    print(f"Migration {version}: {len(app)} bytes, {dest / 'v2.json'}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="command", required=True)
+    move = commands.add_parser("migration", help="stage a separate phone migration, never a regular OTA")
+    for key in ("source", "work", "staging", "buildroot-output"):
+        move.add_argument("--" + key, type=Path, required=True)
+    move.add_argument("--legacy", type=Path, action="append", required=True,
+                      help="trusted ZIP or images directory for each build allowed on the old layout")
+    move.add_argument("--cmake", default=shutil.which("cmake") or "cmake")
+    move.add_argument("--jobs", type=int, default=1)
     compile = commands.add_parser("build")
     compile.add_argument("--source", type=Path, required=True)
     compile.add_argument("--sdk", type=Path, required=True)
     compile.add_argument("--cmake", required=True)
     compile.add_argument("--ninja", required=True)
-    compile.add_argument("--uopbridge-image", type=Path, required=True)
+    compile.add_argument("--uopbridge-image", type=Path, help="external recovery SPL for legacy srgnboot")
     compile.add_argument("--srgnboot-image", type=Path, required=True)
     compile.add_argument("--jobs", type=int, default=1)
     output = commands.add_parser("install")
@@ -276,6 +406,8 @@ def main():
         source.add_argument("--override-source", type=Path)
         command.add_argument("--source-url")
     args = parser.parse_args()
+    if args.command == "migration":
+        return migration(args)
     if bool(args.revision) != bool(args.source_url):
         parser.error("--source-url is only required with --revision")
     (build if args.command == "build" else install)(args)

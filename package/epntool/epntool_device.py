@@ -60,27 +60,48 @@ def usb_client_module():
         sys.path.remove(str(directory))
 
 
+class UsbAbsent(RuntimeError):
+    pass
+
+
+def select_usb_device(module, args):
+    devices = list(module.usb.core.find(find_all=True, idVendor=0x1d6b, idProduct=0x0203))
+    serial = getattr(args, "serial", None)
+    if serial:
+        devices = [device for device in devices if device.serial_number == serial]
+    port = getattr(args, "usb_port", None)
+    if port is not None:
+        try:
+            expected = tuple(int((port / name).read_text()) for name in ("busnum", "devnum"))
+        except FileNotFoundError:
+            raise RuntimeError(f"USB 端口 {port.name} 上未发现 APP 设备") from None
+        devices = [device for device in devices if (device.bus, device.address) == expected]
+        if not devices:
+            raise RuntimeError(f"USB APP 设备与指定端口 {port.name} 不一致")
+    if not devices:
+        raise UsbAbsent("未找到匹配的 USB APP 设备")
+    if len(devices) != 1:
+        raise RuntimeError("无法唯一确定 USB APP 设备；请仅连接一台设备或指定目标")
+    return devices[0]
+
+
+def reconnect_serial(device):
+    serial = device.serial_number
+    if not serial or not serial.strip():
+        raise RuntimeError("USB APP 未提供序列号，无法在多步操作中确认原设备，请检查固件和 SID")
+    return serial
+
+
 class UsbSession:
     def __init__(self, args):
         module = usb_client_module()
-        devices = list(module.usb.core.find(find_all=True, idVendor=0x1d6b, idProduct=0x0203))
-        serial = getattr(args, "serial", None)
-        if serial:
-            devices = [device for device in devices if device.serial_number == serial]
-        port = getattr(args, "usb_port", None)
-        if port is not None:
-            try:
-                expected = tuple(int((port / name).read_text()) for name in ("busnum", "devnum"))
-            except FileNotFoundError:
-                raise RuntimeError(f"USB 端口 {port.name} 上未发现 APP 设备") from None
-            devices = [device for device in devices if (device.bus, device.address) == expected]
-            if not devices:
-                raise RuntimeError(f"USB APP 设备与指定端口 {port.name} 不一致")
-        if len(devices) != 1:
-            raise RuntimeError("无法唯一确定 USB APP 设备；请仅连接一台设备或指定目标")
-        self.client = module.UsbResponderClient(0x1d6b, 0x0203, device=devices[0],
+        self.device = select_usb_device(module, args)
+        self.client = module.UsbResponderClient(0x1d6b, 0x0203, device=self.device,
                                                timeout_ms=int(args.timeout * 1000))
         self.timeout_ms = int(args.timeout * 1000)
+
+    def reconnect_serial(self):
+        return reconnect_serial(self.device)
 
     def __enter__(self):
         return self
@@ -148,9 +169,12 @@ def verify_system(args, images, *, boot_ready=False, logo_result=None):
             print(f"VERIFIED {partition} {length} SHA256={digest}")
         if logo_result is not None:
             # The ROM stamps boot_media, but leaves the selected image checksum and lengths intact.
-            output = session.command("for a in 0x2000c 0x20010 0x2003c; do devmem \"$a\" 32 || exit 1; done")
+            streaming = "spi_logo_crc32" in logo_result
+            offsets = "0x2000c 0x20010 0x2003c" + (" 0x20030" if streaming else "")
+            output = session.command(f"for a in {offsets}; do devmem \"$a\" 32 || exit 1; done")
             actual = [int(word, 16) for word in output.splitlines()]
-            expected_logo = [logo_result[key] for key in ("egon_checksum", "egon_len", "gzip_len")]
+            expected_logo = [logo_result["egon_checksum"], logo_result["egon_len"]]
+            expected_logo.extend([0, 0x53384353] if streaming else [logo_result["gzip_len"]])
             dump = session.command("od -An -v -tu1 /proc/device-tree/chosen/srgn,bootinfo")
             info = bytes(int(byte) for byte in dump.split())
             if not 1 < len(info) <= 768 or info[-1] or b"\x00" in info[:-1]:
@@ -159,7 +183,13 @@ def verify_system(args, images, *, boot_ready=False, logo_result=None):
             expected_logo[0] = (expected_logo[0] + info_sum) & 0xffffffff
             if actual != expected_logo:
                 raise RuntimeError(f"Logo 已写入，但启动 SRAM 头不匹配：设备={actual}，期望={expected_logo}")
-            print(f"VERIFIED boot_logo {actual[2]} B，启动 eGON {actual[1]} B，checksum={actual[0]:#010x}")
+            if streaming:
+                dump = session.command("od -An -v -tu1 /proc/device-tree/chosen/srgn,boot-logo")
+                data = bytes(int(byte) for byte in dump.split())
+                if (len(data) != 8 or int.from_bytes(data[:4], "big") != logo_result["gzip_len"] or
+                        int.from_bytes(data[4:], "big") != logo_result["spi_logo_crc32"]):
+                    raise RuntimeError("开机图已写入，但首级通过 SPI 读取的长度或 CRC32 不匹配")
+            print(f"VERIFIED boot_logo {logo_result['gzip_len']} B，启动 eGON {actual[1]} B，checksum={actual[0]:#010x}")
         if boot_ready:
             status = session.command("cd /sys/class/power_supply/epass-bmc && cat boot_ready bmc_version")
             ready, _, version = status.partition("\n")

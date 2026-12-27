@@ -103,17 +103,28 @@ static int sync_clock(void)
                             &valid, &automatic, &offset, &revision, &epoch);
             fclose(input);
         }
+        int usable = 0, zone = current_offset;
         if (fields == 5 && (valid == 0 || valid == 1) && (automatic == 0 || automatic == 1) &&
             offset >= -720 && offset <= 840) {
             if (valid && revision && epoch >= INT64_C(1577836800) - 840 * 60 &&
                 epoch < INT64_C(4102444800) + 720 * 60) {
                 struct timespec value = {.tv_sec = epoch};
-                if (revision == applied || !clock_settime(CLOCK_REALTIME, &value)) applied = revision;
+                if (revision == applied || !clock_settime(CLOCK_REALTIME, &value)) {
+                    usable = 1;
+                    zone = offset;
+                    applied = revision;
+                }
             }
-            int usable = applied != 0;
-            int zone = valid && revision == applied ? offset : current_offset;
-            if ((current_valid != usable || current_auto != automatic || current_offset != zone) &&
-                !publish_clock(usable, automatic, zone)) {
+        } else {
+            automatic = -1;
+        }
+        if (!usable) applied = 0;
+        if (current_valid != usable || current_auto != automatic || current_offset != zone) {
+            if (publish_clock(usable, automatic, zone)) {
+                /* Never leave a stale success visible if the replacement failed. */
+                unlink(EPASS_TIME_STATE);
+                current_valid = -1;
+            } else {
                 current_valid = usable;
                 current_auto = automatic;
                 current_offset = zone;
@@ -123,20 +134,36 @@ static int sync_clock(void)
     }
 }
 
+static int child_ok(pid_t child);
+
 static int reboot_fel(void)
 {
+    /* Keep a previous request's watchdog from cancelling a later request. */
+    int lock = open("/run/epass-fel.lock", O_CREAT | O_CLOEXEC | O_WRONLY, 0600);
+    if (lock < 0 || flock(lock, LOCK_EX | LOCK_NB)) {
+        perror("FEL lock");
+        return 1;
+    }
     sync();
     if (set_attribute("reboot_fel", "1")) return 1;
     pid_t child = fork();
     if (child < 0) { perror("fork"); set_attribute("reboot_fel", "0"); return 1; }
     if (!child) {
-        setsid();
+        if (setsid() < 0) goto cancel;
         int sink = open("/dev/null", O_RDWR);
-        if (sink < 0) _exit(1);
-        for (int descriptor = 0; descriptor < 3; ++descriptor) dup2(sink, descriptor);
+        if (sink < 0) goto cancel;
+        for (int descriptor = 0; descriptor < 3; ++descriptor)
+            if (dup2(sink, descriptor) < 0) goto cancel;
         if (sink > 2) close(sink);
         sleep(1);
-        execl("/sbin/reboot", "reboot", (char *)NULL);
+        pid_t reboot = fork();
+        if (!reboot) {
+            execl("/sbin/reboot", "reboot", (char *)NULL);
+            _exit(127);
+        }
+        /* A successful BusyBox exit only confirms that init was notified. */
+        if (reboot > 0 && child_ok(reboot)) sleep(30);
+cancel:
         set_attribute("reboot_fel", "0");
         _exit(1);
     }

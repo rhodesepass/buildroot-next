@@ -41,8 +41,58 @@ def pane(endpoint, channel):
         termios.tcsetattr(sys.stdin.fileno(), termios.TCSADRAIN, saved)
 
 
+class HistoryReceiver:
+    """Separate the initial unsolicited backlog from the requested replay."""
+
+    def __init__(self, receive):
+        self.receive = receive
+        self.pending = bytearray()
+        self.last = 0
+
+    def __call__(self, sender, data):
+        if self.pending is None:
+            self.receive(sender, data)
+            return
+        self.last = asyncio.get_running_loop().time()
+        self.pending.extend(data)
+        # Rewinding a busy stream can discard data beyond the smaller history
+        # window or deliver it twice. Keep the original stream in that case.
+        if len(self.pending) >= 4096:
+            self.forward()
+
+    def forward(self):
+        data, self.pending = self.pending, None
+        if data:
+            self.receive(None, bytes(data))
+
+
+async def subscribe_history(client, app_receiver, bmc_receiver, timeout):
+    from epntool import control, LOG, UART_TX
+
+    app, bmc = HistoryReceiver(app_receiver), HistoryReceiver(bmc_receiver)
+    await client.start_notify(UART_TX, app)
+    await client.start_notify(LOG, bmc)
+    # Notifications can start before BlueZ has finished installing the two
+    # subscriptions. Request the history only once both callbacks are ready.
+    now = asyncio.get_running_loop().time
+    start = now()
+    quiet = .3
+    for stream, request in ((app, "uart-replay"), (bmc, "log-replay")):
+        while stream.pending is not None:
+            remaining = max(start, stream.last) + quiet - now()
+            if remaining <= 0:
+                # Replay can arrive inside the command, before its acknowledgement.
+                stream.pending = None
+                await control(client, request, timeout)
+                break
+            if now() >= start + 2:
+                stream.forward()
+                break
+            await asyncio.sleep(min(remaining, start + 2 - now()))
+
+
 async def monitor(args):
-    from epntool import connect_device, control, LOG, UART_RX, UART_TX
+    from epntool import connect_device, UART_RX
     session = f"epntool-{os.getpid()}"
 
     def tmux(*arguments, check=True):
@@ -135,10 +185,7 @@ async def monitor(args):
                 tmux("split-window", "-v", "-t", session, pane_command("bmc"))
                 tmux("select-pane", "-t", f"{session}:0.0")
                 await asyncio.wait_for(asyncio.gather(*(event.wait() for event in connected.values())), 10)
-                await client.start_notify(UART_TX, receiver("app"))
-                await client.start_notify(LOG, receiver("bmc"))
-                await control(client, "uart-replay", args.timeout)
-                await control(client, "log-replay", args.timeout)
+                await subscribe_history(client, receiver("app"), receiver("bmc"), args.timeout)
                 environment = os.environ.copy()
                 environment.pop("TMUX", None)
                 attached = await asyncio.create_subprocess_exec("tmux", "-L", session, "attach-session", "-t", session, env=environment)

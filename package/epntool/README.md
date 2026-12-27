@@ -100,9 +100,14 @@ D1s NAND，写后回读 Logo，再检查正常启动实际采用的 eGON 头。
 BMC bootloader。触控由 srgnboot 按需从 BMC 获取并更新。
 `--wipe` 清除 APP data；`--scrub` 对 APP NAND 全片强制重擦并重扫坏块，隐含
 wipe，不擦除 BMC 的 NVS/storage。`--no-bmc-bl` 保留 BMC bootloader，照常更新 BMC 应用。
-`epntool flash --bmc` 可直接首刷空白 ESP。检测到分区表扇区全为 FF 时，
-工具用发布包的分区表和初始 OTA 数据安装 BMC 到 ota_0，并逐项回读。
-首刷需要 bootloader，已有分区表的设备沿用其布局和活动槽。
+首刷需要 bootloader。检测到分区表扇区全为 FF 时，工具用发布包的分区表和
+初始 OTA 数据安装 BMC 到 ota_0，并逐项回读。新表中 ota_0 位于 `0x220000`，
+ota_1 位于 `0x40000`。已有分区表的设备按实读布局和活动槽写入，普通更新保留分区表。
+
+BMC 大于 `0x180000` 字节时，组合刷写在进入维护前核对设备报告的布局和槽容量。
+已处于 FEL 或 USB 桥时无法提前核对，请先执行 `epntool flash --only bmc`，
+按实际分区表检查容量，再单独刷写系统。若旧表容量不足，停止更新，
+不要用出厂全擦代替普通升级。显式出厂重置按发布包的初始布局重新安装。
 
 在已装好系统的设备上，只通过 USB 更新 BMC 应用时，使用
 `epntool flash --via usb --only bmc --no-bmc-bl`。先追加 `--dry-run` 核对目标。
@@ -168,6 +173,10 @@ Electric Pass 或 Quick Start 任一正常模式后，刷写流程即完成。�
 串口 RTS/DTR 控制 APP；BMC 烧录复用 uopbridge 专用 ESP 复位/下载线路。
 APP 镜像错误导致 BLE FEL 控制不可用时，停止并报告错误，不继续刷外设。
 
+每次进入 FEL 时，工具都会重新确认 D1/F133 芯片与原 USB 端口。单个 FEL 阶段中 USB 设备重新枚举时会停止写入。请保持原 USB 线连接，排除多台设备同时进入 FEL 的情况，核对目标后再继续。
+
+普通 USB 桥进入 ESP 下载模式后，如果在首次写入前连接或切换波特率失败，工具只会向同一端口、同一次枚举的原桥请求恢复启动。请检查设备重新上线及运行版本。若已经开始写入或回读失败，保持供电并用原桥修复。
+
 ## OTA
 
 ```sh
@@ -192,6 +201,20 @@ rootfs 内容变化后旧 upper 被隔离，用户数据和已装包独立保留
 只更新 BMC。主机直传 ESP 备用槽，校验成功后才提交。D1s 保持运行至重启。
 齿轮救援已存在未完成的分帧传输时，用 `epntool ota-ble --bmc --no-boot --no-rootfs` 恢复。
 
+### 分帧 OTA 提交确认和延迟重启
+
+操作前记录已配对设备的 ID 和本轮命令打印的最后一份 END 回执。会话号用十进制。`bmc` 表示只更新 BMC，`system` 表示只更新 NAND，`combined` 表示组合更新。组合更新使用最后一份 NAND 镜像的会话号和长度。将下例中的变量替换为本轮记录。
+
+```sh
+epntool ota-status --mac "$BLE" --device-id "$ID"
+```
+
+- 若 `ota-finish` 超时，提交结果未知。先核对设备 ID、会话、目标和持久化字节数。仅当同一轮 END 已完成且仍待提交时，执行 `epntool ota-finish --mac "$BLE" --device-id "$ID" --target "$TARGET" --session "$SESSION" --size "$BYTES"`。如果设备已经提交，工具只查询，不再提交。
+- 若使用 `--no-reboot` 或已确认 BMC 提交，执行 `epntool ota-reboot --mac "$BLE" --device-id "$ID" --target "$TARGET" --session "$SESSION" --size "$BYTES"`。纯系统更新提交后使用 `epntool boot --mac "$BLE"`。
+- 若重启回复丢失，设备可能已启动。重新连接并核对运行版本和槽位，避免重复发送重启或重新上传。状态不全、会话不同、需要修复其他分区时，工具停止操作。
+
+仅通过 Wi-Fi 直传 ESP 备用槽时，没有分帧 END 回执。请通过原 Wi-Fi 固件接口检查暂存和运行槽，按该接口的独立流程处理。
+
 BLE OTA 的 `--att-payload` 默认 20。已确认协商 MTU 为 247 时可用
 `epntool ota-ble --att-payload 224`。工具按带应答写入的协商 MTU 扣除
 ATT 和加密开销，超过可用长度会在进入 OTA 前报错。
@@ -201,6 +224,11 @@ Wi-Fi 必须选择 `--ap`、`--ssid` 或 `--url`。前两种默认通过 BLE 配
 会显示热点信息，并等待电脑连接后继续。SSID 密码省略时隐藏输入；
 `--psk` 可能进入 shell 历史，工具不打印它。`--url` 复用设备已建立的会话，
 无需 BLE，令牌从 `BMC_TOKEN` 或隐藏输入读取；它不会自行建立 Wi-Fi 会话。
+
+无线升级 BMC 前通过 BLE `device-info` 或 Wi-Fi `GET /v1/bmc/firmware`
+核对 `bmc_layout` 和 `bmc_slot_size`。旧设备同时缺少这两个字段时，槽容量按
+`0x180000` 处理。新布局每槽 `0x1e0000` 字节，只能安装带 `EPN-LAY2` 标志的
+正式 BMC。常规工具不安装过渡固件。回执含非零 `guard_error` 时不继续提交或重启。
 
 沿用已实现的上传/END 校验/提交协议，任一失败即停止，不自动重试提交。
 各芯片不是原子事务。成功 ACK、USB 回读均不代表更新后屏幕/触摸功能验收。
@@ -236,10 +264,13 @@ epntool logo status --url http://192.168.4.1
 
 直接设置 PNG、JPEG 时，工具先读取设备当前的 `capacity` 并以它为编码预算。
 已有 C8 gzip 或通过 `--rgb565` 无损转换的资产按原数据核对容量。
-成功设置后返回 `source=custom` 对应的 JSON，包含压缩长度、CRC32、组合
-eGON 的总长度、校验和及可用容量。下次正常启动时，新图显示在屏幕中央，
+成功设置后返回 `source=custom` 对应的 JSON，包含压缩长度、CRC32、
+eGON 的总长度、校验和及可用容量。SC8S 首级通过 SPI0 读取开机图，eGON
+只包含首级和 BootInfo。设备启动后可从 `/proc/device-tree/chosen/srgn,boot-logo`
+读出本次所用压缩图的长度与 CRC32，均为大端 32 位整数，两项为零表示未使用自定义图片。
+SC8L 首级保留拼接图像后的 eGON 校验逻辑。下次正常启动时，新图显示在屏幕中央，
 首级在上方显示仿 BIOS 文字。`logo reset`
-清除自定义图，此时 `logo status` 中的 `source` 为 `default`。若需要原品牌
+清除自定义图，首级直接绘制默认启动界面，此时 `logo status` 中的 `source` 为 `default`。若需要原品牌
 Logo，可用上面的 `--rgb565` 命令转换后，再执行 `epntool logo set original.c8.gz`。
 `--colors` 设置普通图片的调色板色数上限。
 
@@ -280,7 +311,10 @@ APP 本机执行 `/usr/bin/epnbmc fel`：同步数据，设置
 `/sys/class/power_supply/epass-bmc/reboot_fel`，通过正常 reboot 停止服务和卸载
 文件系统。内核在 restart prepare 阶段发带 boot epoch 的 SPI FEL 请求，
 BMC 在 ACK 已被读取后延迟一秒复位 APP 并提供 FEL SPL；未读取 ACK 则取消。
-主机最后检查 D1s FEL 枚举，不把 USB 命令返回当成 FEL 成功。
+派生、重定向或执行重启程序失败时，`epnbmc` 会撤销请求。重启程序正常返回后，
+如果 30 秒内系统仍在运行，看护进程也会撤销请求。兼容入口 `mstm-fel` 同样执行
+`epnbmc fel`，不再单独写 RTC。两个入口共用互斥锁，已有请求时请等待该次操作结束。
+主机最后检查原端口的 D1s FEL 枚举。
 需要新版 Linux 补丁 0025、BMC 固件和 epnbmc。APP 已损坏或无法正常重启时，
 使用 BLE 或 `--manual-fel`。
 
@@ -314,6 +348,9 @@ epntool sync-time --mac AA:BB:CC:DD:EE:FF --force
 
 执行 `epntool package list --json` 查看 ROM、NAND、SD 和调试覆盖。独立 SDK 首次解压后运行 `"$SDK/relocate-sdk.sh"`，再载入 `. "$SDK/environment-setup"`。在任意工程目录可执行下列命令，`APP_DIR` 是含 appconfig.json 和可执行入口的成品目录，`FEED` 是应用目录外的独立输出目录。打包会替换该目录的 packages.json。
 
+制包时，工具只在临时副本中将应用 UUID 统一为带连字符的小写格式，包内的 `appconfig.json` 与清单使用相同的值，源目录保持原样。
+向同一仓库目录并发执行 `epntool package repository` 时，工具会等前一次发布完成后再合并清单。若同一版本的兼容范围重叠且内容不同，请提高应用版本或修订号后重新制包。仓库所在文件系统需支持目录 `flock`，手工覆盖清单不受此锁保护。
+
 ```sh
 epntool package pack "$APP_DIR" --feed "$FEED"
 epntool package plan "$APP_ID" --feed "$FEED" --scope app
@@ -337,7 +374,7 @@ epntool package pack output/target/app/video_player --revision 3 --feed "$FEED"
 epntool package plan video_player --feed "$FEED"
 epntool package upgrade video_player --feed "$FEED"
 epntool package remove video_player
-epntool package poll "$JOB"
+epntool package poll "$JOB" --serial "$APP_SERIAL"
 epntool package retired
 ```
 
@@ -352,6 +389,20 @@ epntool package retired
 v3 全量清单按渠道汇总，兼容条件在每个版本的 `compatibility` 中。同一版本可以有适用范围互斥的构建，已发布的制品不可改写。制包时从应用的 `appconfig.json` 读取可选的 `compatibility.platforms`、`compatibility.arch`、`compatibility.abi`。默认使用 `srgncity`、`riscv64` 和 ABI 1。例如 `"abi":[1,3]` 只允许 1 和 3。主机会核对制品的平台标签与依赖，查询更新时按平台、架构和 ABI 筛选。出厂型号只影响显示。
 
 应用包名从目录 ID 生成，简介和应用版本取自 `appconfig.json`。用 `--revision` 指定打包修订号。列表优先显示 `app_ver`，`package info` 和 `package list --json` 也提供用于升级比较的完整包版本 `version`。
+
+普通应用无需提供 `usb_mode`。需要在 USB 模式中注册的应用，在版本 2 的 `appconfig.json` 中增加以下成员。打包时检查声明，安装后主界面按当前选用的应用清单加载，移除应用时自动移除入口。主界面和 USB 服务都需要支持插件交接。
+
+```json
+{
+  "usb_mode": {
+    "id": "sample", "name": "示例", "description": "使用 USB 示例功能。",
+    "exclusive": true, "requires_host": true, "remember": false,
+    "hide_from_apps": true, "requires_bmc_hci": false
+  }
+}
+```
+
+应用类型为 `fg` 或 `bg`，入口需要支持 `--usb`。后两个字段可省略，默认均为 `false`。ID 使用 `[a-z][a-z0-9_-]{0,30}`，保留 `greeter`、`epass`、`mtp`、`fido`、`charge`、`none`。名称和说明分别最多 39、383 个 UTF-8 字节。开发版可用 `epntool package install usb_ble --scope app --feed output/images/apps` 安装蓝牙适配器，或用 `usb_display` 安装 USB 副屏。卸载用 `epntool package remove usb_ble --scope app` 或 `epntool package remove usb_display --scope app`。
 
 系统和应用均可免签制包。主机核对包和镜像的 SHA-256，设备用 apk-tools 3 校验文件内容。服务重启可能中断连接，重连后按任务号查询状态。
 
@@ -386,6 +437,12 @@ BMC 只读日志。APP 的 Ctrl-C/Ctrl-D 原样发给设备；`Ctrl-a d` 退出�
 此次会话，`Ctrl-a` 再按方向键切换窗格。日志按 APP/BMC 分文件保存。
 断线或显示队列积压会停止，不静默丢弃数据。monitor 当前需要 POSIX 终端。
 
+两窗格就绪后，monitor 先订阅 APP 串口和 BMC 日志，分别暂存订阅初期的通知。
+某一路连续 300 毫秒没有新数据时，工具向该路请求历史，从回放开始显示和写入
+日志，避免把早到的开头显示两遍。若暂存已达 4096 字节，或两路订阅就绪后
+2 秒内该路仍在持续输出，工具直接显示已接收的数据并继续实时接收，不再回放
+该路更早的历史。回放请求失败时本次监视停止。已被设备缓冲区覆盖的内容无法恢复。
+
 `epntool sid` 和 `epntool usb sid` 在 Linux USB 管理模式下输出四行。`epass_sid` 为 D1s SID（32 个十六进制字符），`c3_id` 为 C3 BLE MAC（12 个十六进制字符），`touch_chipid` 为 CH32V006 Chip ID（8 个十六进制字符），`touch_uid` 为触控芯片的出厂唯一编号（24 个十六进制字符）。触控标识缺失时对应两行输出 `unavailable`。多设备时可用 `epntool sid --serial SERIAL` 选择设备。
 
 其他 `usb` 命令原样交给 usbaiohost，保留其帮助、选项和退出码。
@@ -403,6 +460,8 @@ epntool sync-apps --only epass_applications
 epntool sync-apps --only quick_start
 epntool sync-apps --skip-rebuild --only epass_drm_app
 ```
+
+未指定 `--serial` 时，`sync-apps` 在首个操作前要求唯一且带有序列号的 APP 设备，建目录、上传和刷新均沿用此序列号。多台设备请显式指定 `--serial`。`--dry-run` 不接触 USB。软件包提交后的轮询也绑定提交设备，断线期间只等待原设备。独立执行 `package poll` 时，建议指定提交作业时的序列号。设备未提供序列号时不能安全重连，请检查 USB 固件及 SID。
 
 按当前 `local.mk` 里的用户态 OVERRIDE 包硬编码顺序重建并经 USB 上传：
 `srgnvdec`、`epass_drm_app`、`epass_applications`、`usb_aio_handler`。

@@ -7,8 +7,6 @@
 #
 ################################################################################
 
-EPASS_FONTS_VERSION = 1.0
-
 EPASS_FONTS_VERSION = 6a1555c339de0d9fdefd9325f740d47b3500b421
 EPASS_FONTS_SITE = https://github.com/rhodesepass/epass-fonts.git
 EPASS_FONTS_SITE_METHOD = git
@@ -32,6 +30,7 @@ EPASS_FONTS_ICONS_ABS = $(if $(EPASS_FONTS_ICONS_FILE),\
 
 # 资料卡的日文补字只进入正文黑体，避免标题宋体随之膨胀。
 define EPASS_FONTS_BUILD_CMDS
+	$(RM) $(@D)/out/*.otf
 	awk '$$1 == "body"' $(@D)/roles.conf | \
 	$(HOST_DIR)/bin/python3 $(@D)/subset_fonts.py \
 		--out $(@D)/out --roles /dev/stdin \
@@ -44,7 +43,7 @@ define EPASS_FONTS_BUILD_CMDS
 		$(if $(EPASS_FONTS_ICONS_ABS),--icons $(EPASS_FONTS_ICONS_ABS))
 	$(if $(EPASS_FONTS_ICONS_ABS),if grep -qix F294 $(EPASS_FONTS_ICONS_ABS); then \
 		$(HOST_DIR)/bin/python3 $(EPASS_FONTS_PKGDIR)/add_bluetooth.py \
-			$(@D)/out/Font-Awesome-7-Free-Solid-900.otf; fi)
+			"$(@D)/out/$$(awk '$$1 == "icon" {print $$2; exit}' $(@D)/roles.conf)"; fi)
 endef
 
 # staging: 生成并装 pkg-config, 供消费程序构建期取路径
@@ -57,9 +56,20 @@ endef
 # target: 装子集字体 + 运行期解析脚本 epass-font
 define EPASS_FONTS_INSTALL_TARGET_CMDS
 	$(INSTALL) -d $(TARGET_DIR)$(EPASS_FONTS_FONTSDIR)
+	$(RM) $(TARGET_DIR)$(EPASS_FONTS_FONTSDIR)/*.otf
 	$(INSTALL) -m 0644 $(@D)/out/*.otf $(TARGET_DIR)$(EPASS_FONTS_FONTSDIR)/
 	$(@D)/gen_consumers.sh sh $(EPASS_FONTS_FONTSDIR) $(@D)/roles.conf > $(@D)/epass-font
 	$(INSTALL) -D -m 0755 $(@D)/epass-font $(TARGET_DIR)/usr/bin/epass-font
 endef
 
 $(eval $(generic-package))
+
+# Keep board inputs as normal prerequisites. Source files only exist after
+# extraction, so include them on subsequent invocations to track local edits.
+ifeq ($(BR2_PACKAGE_EPASS_FONTS),y)
+$(EPASS_FONTS_TARGET_BUILD): $(BR2_CONFIG) $(EPASS_FONTS_CHARSET_ABS) \
+	$(foreach f,$(EPASS_FONTS_CHARSET_ABS),$(wildcard $(f)/*.txt)) \
+	$(EPASS_FONTS_BODY_EXTRA) $(EPASS_FONTS_ICONS_ABS) \
+	$(EPASS_FONTS_PKGDIR)/epass-fonts.mk $(EPASS_FONTS_PKGDIR)/add_bluetooth.py \
+	$(wildcard $(addprefix $(EPASS_FONTS_DIR)/,roles.conf subset_fonts.py gen_consumers.sh original/*.otf))
+endif

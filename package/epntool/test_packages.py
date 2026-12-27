@@ -1,7 +1,10 @@
 import hashlib
 import json
 from pathlib import Path
+import shutil
+import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -9,10 +12,56 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import epntool
+from epntool_pack import package_record
 import epntool_packages as packages
 
 
 class RetiredTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which("busybox"), "requires BusyBox ash")
+    def test_export_checks_both_commands_and_download(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(packages, "UsbSession") as session:
+            overlay = Path(tmp)
+            retired = overlay / "system/retired"
+            output = overlay / "saved.tar.gz"
+
+            def command(cmd):
+                script = cmd.replace("/overlay", tmp)
+                if fault in ("tar", "gzip"):
+                    script = f"{fault}() {{ return 1; }}\n" + script
+                try:
+                    return subprocess.check_output(["busybox", "ash", "-c", script], text=True)
+                except subprocess.CalledProcessError as exc:
+                    raise RuntimeError(cmd) from exc
+
+            def download(path, target):
+                if fault == "usb":
+                    raise OSError("disconnected")
+                if fault == "digest":
+                    target.write_bytes(b"partial")
+                else:
+                    shutil.copyfile(overlay / Path(path).name, target)
+
+            session.command.side_effect = command
+            session.client.file_get.side_effect = download
+            for name in ("legacy", "pending.aB012z", "a" * 64 + ".123456"):
+                source = retired / name / ".hidden"
+                source.parent.mkdir(parents=True)
+                source.write_bytes(b"keep")
+                args = epntool.parser().parse_args(["package", "export-retired", name, "--output", str(output)])
+                for fault in ("tar", "gzip", "usb", "digest", None):
+                    with self.subTest(name=name, fault=fault):
+                        if fault:
+                            with self.assertRaises((RuntimeError, OSError)):
+                                packages.retired(session, args)
+                            self.assertFalse(output.exists())
+                        else:
+                            packages.retired(session, args)
+                            with tarfile.open(output, "r:gz") as archive:
+                                self.assertEqual(archive.extractfile(name + "/.hidden").read(), b"keep")
+                            output.unlink()
+                        self.assertEqual(source.read_bytes(), b"keep")
+                        self.assertFalse(list(overlay.glob(".export-*")))
+
     def test_interrupted_layer(self):
         with patch.object(packages, "UsbSession") as session:
             for item in ("pending", "pending.xyz", "pending.123456/..", "pending.12345;"):
@@ -30,6 +79,36 @@ class RetiredTest(unittest.TestCase):
 
 
 class StandaloneAppTest(unittest.TestCase):
+    def test_usb_mode_is_optional_and_validated_on_pack(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            app = Path(tmp) / "usb_demo"
+            app.mkdir()
+            (app / "run").touch(mode=0o755)
+            config = dict(version=2, executable={"file": "run"}, app_ver=1,
+                          uuid="aa35c554-b7b5-47e5-b5ed-bd24f4ecdf46", type="fg")
+            mode = dict(id="demo_2", name="示例", description="测试模式", exclusive=True,
+                        requires_host=True, remember=False)
+
+            def record(**updates):
+                (app / "appconfig.json").write_text(json.dumps({**config, **updates}))
+                return package_record(app, "app", 0)
+
+            # Registry data lives only in the selected manifest. No feed format change.
+            self.assertEqual(record(), record(usb_mode=mode))
+            self.assertFalse(record(type="bg", usb_mode=dict(mode, hide_from_apps=True,
+                                                              requires_bmc_hci=True))["sd"])
+            for field, bad in (("id", "epass"), ("id", "x" * 32), ("id", "1demo"), ("id", "a/b"),
+                               ("name", "蓝" * 14), ("name", "x\ny"), ("description", ""),
+                               ("exclusive", 1), ("requires_host", False), ("remember", True),
+                               ("hide_from_apps", "yes"), ("requires_bmc_hci", 0)):
+                with self.subTest(field=field, value=bad), self.assertRaisesRegex(ValueError, "usb_mode"):
+                    record(usb_mode={**mode, field: bad})
+            for invalid in (None, [], {}, {k: v for k, v in mode.items() if k != "remember"}):
+                with self.assertRaisesRegex(ValueError, "usb_mode"):
+                    record(usb_mode=invalid)
+            with self.assertRaisesRegex(ValueError, "usb_mode"):
+                record(type="fg_ext", usb_mode=mode)
+
     def test_install_file_and_feed_outside_buildroot(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(epntool, "buildroot", side_effect=AssertionError):
             feed = Path(tmp)

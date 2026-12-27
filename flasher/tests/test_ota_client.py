@@ -33,9 +33,9 @@ class ProtocolTests(unittest.TestCase):
 
     def test_bmc_image_and_stage_boundaries(self):
         self.assertEqual(ota.TARGETS['bmc'], 7)
-        for size in (288, 0x180000):
+        for size in (288, 0x180000, 0x1e0000):
             ota.validate_image(b'\xe9' + bytes(size - 1), 7)
-        for data in (b'', b'\xe9' + bytes(286), bytes(288), b'\xe9' + bytes(0x180000)):
+        for data in (b'', b'\xe9' + bytes(286), bytes(288), b'\xe9' + bytes(0x1e0000)):
             with self.assertRaises(ValueError):
                 ota.validate_image(data, 7)
         self.assertEqual(ota.status(struct.pack('<8I', ota.MAGIC, 1, 1, 288, 288, 4, 0, 3))['stage'], 3)
@@ -175,9 +175,33 @@ class UploadTests(unittest.IsolatedAsyncioTestCase):
 
 
 class TransactionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_bmc_preflight_rejects_before_maintenance_or_upload(self):
+        small = b"\xe9" + bytes(287)
+        tagged = small + b"EPN-LAY2"
+        large = tagged.ljust(0x180001, b"\xff")
+        known = {"bmc_layout": 2, "bmc_slot_size": 0x1e0000}
+        for info, data in (({}, large), (known, small), (known, small + b"EPN-MIG2"),
+                           (dict(known,bmc_migration=1),tagged), (dict(known,bmc_layout=0),tagged),
+                           (dict(known,bmc_slot_size=0x180000),tagged), ({"bmc_layout": 2},large)):
+            with self.subTest(info=info, size=len(data)):
+                ble = ota.Uploader(None)
+                ble.control = AsyncMock(return_value=ota.json.dumps(info))
+                with self.assertRaises(ValueError):
+                    await ota.update_transaction(ble, types.SimpleNamespace(boot=False), [(data,7),(b'fit',1)])
+                ble.control.assert_awaited_once_with("device-info")
+                http = ota.HttpUploader("http://127.0.0.1", "test")
+                self.addCleanup(http.close)
+                http.request = AsyncMock(return_value=ota.json.dumps(info).encode())
+                with self.assertRaises(ValueError):
+                    await ota.update_transaction(http, types.SimpleNamespace(boot=False), [(data,7),(b'fit',1)])
+                http.request.assert_awaited_once_with("GET","/v1/bmc/firmware")
+        for info, data in (({},small), ({},tagged), (known,large)):
+            ota.esp.layout.validate_reported_target(data, info)
+
     async def test_bmc_reboot_disconnect_reports_committed_and_does_not_retry(self):
         events = []
         class Updater:
+            check_bmc = AsyncMock()
             async def control(self, command):
                 events.append(command)
                 if command == 'ota-reboot':
@@ -190,9 +214,37 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             await ota.update_transaction(Updater(), types.SimpleNamespace(boot=True), [(b'app', 7), (b'boot', 1)])
         self.assertEqual(events, ['ota-bmc', 7, 'ota', 1, 'ota-finish', 'ota-reboot'])
 
+    async def test_lost_finish_keeps_the_last_receipt_and_never_restarts(self):
+        import contextlib
+        import io
+        events = []
+
+        class Updater:
+            client = types.SimpleNamespace(device_id="aabbccddeeff")
+            check_bmc = AsyncMock()
+
+            async def control(self, command):
+                events.append(command)
+                if command == "ota-finish":
+                    raise TimeoutError("lost")
+
+            async def wait_stage(self, stage):
+                pass
+
+            async def upload(self, data, target):
+                events.append(target)
+                return 82 if target == 7 else 99
+
+        with contextlib.redirect_stdout(io.StringIO()) as output:
+            with self.assertRaisesRegex(RuntimeError, "提交结果未知.*ota-status.*不要重新上传"):
+                await ota.update_transaction(Updater(), types.SimpleNamespace(boot=True), [(b'app', 7), (b'boot', 1)])
+        self.assertEqual(events, ["ota-bmc", 7, "ota", 1, "ota-finish"])
+        self.assertIn("--device-id aabbccddeeff --target combined --session 99 --size 4", output.getvalue())
+
     async def test_bmc_no_boot_only_commits(self):
         events = []
         class Updater:
+            check_bmc = AsyncMock()
             async def control(self, command):
                 events.append(command)
             async def wait_stage(self, stage):
@@ -215,6 +267,9 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                             self.buffer = bytearray()
                             self.target = None
                         def control(self, command):
+                            if command == 'device-info':
+                                self.reply = b'OK {}'
+                                return
                             events.append(command)
                             self.reply = ('OK ' + command).encode()
                             if command in ('ota-bmc', 'ota'):
@@ -243,6 +298,8 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
                             if len(self.buffer) == 2052:
                                 self.receive(self.buffer)
                         async def request(self, method, path, data=None):
+                            if path == '/v1/bmc/firmware':
+                                return b'{}'
                             if path == '/v1/control':
                                 self.control(data.decode())
                                 return self.reply
@@ -273,6 +330,7 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             for fail_target in (None, *targets, 'ota-finish'):
                 events = []
                 class Updater:
+                    check_bmc = AsyncMock()
                     async def control(self, command):
                         events.append(command)
                         if command == fail_target:
@@ -343,6 +401,8 @@ class TransactionTests(unittest.IsolatedAsyncioTestCase):
             self.addCleanup(uploader.close)
             events = []
             async def request(method, path, body=None):
+                if path == '/v1/bmc/firmware':
+                    return b'{}'
                 self.assertEqual(path, '/v1/control')
                 events.append(body.decode())
                 return b'OK ota-bmc: ESP_OK combine=1' if capable else b'OK ota-bmc: ESP_OK'

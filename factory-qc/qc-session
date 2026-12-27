@@ -51,6 +51,7 @@ check() {
         [ -e /tmp/qc-summary.done ] && echo SUMMARY-DONE
         if [ -e /tmp/qc-exit-done ]; then
             sed 's/^/PARK /' /tmp/qc-park.log
+            printf 'PARK STATUS '; cat /tmp/qc-exit-done
             echo 'PAGE exit'
             touch /tmp/qc-exit-acked
         elif [ -e /tmp/qc-exit-request ]; then
@@ -64,6 +65,10 @@ check() {
     ui-log) tail -20 /tmp/qc-panel.log ;;
     board) printf '%s %s\n' "$(tr -d '\000' </proc/device-tree/srgn,platform)" "$(uname -m)"
            uname -r; grep MemTotal /proc/meminfo ;;
+    installed-reference)
+        [ -s /installed ] || return 1
+        result=$(sha256sum /installed) || return 1
+        printf '%s\n' "${result%% *}" ;;
     installed)
         while read -r part length expected; do
             result=$(epnbmc hash "$part" "$length") || return 1

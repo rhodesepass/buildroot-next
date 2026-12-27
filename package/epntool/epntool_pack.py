@@ -49,6 +49,30 @@ def validate_tree(path):
     return files
 
 
+def validate_usb_mode(config):
+    """Match the launcher contract without adding plugin state to the catalog."""
+    if "usb_mode" not in config:
+        return
+    mode = config["usb_mode"]
+    if not isinstance(mode, dict) or config["type"] not in ("fg", "bg"):
+        raise ValueError("usb_mode requires an fg or bg app and an object")
+    ident = mode.get("id")
+    if (not isinstance(ident, str) or not re.fullmatch(r"[a-z][a-z0-9_-]{0,30}", ident)
+            or ident in {"greeter", "epass", "mtp", "fido", "charge", "none"}):
+        raise ValueError("invalid or reserved usb_mode.id")
+    for key, limit in (("name", 39), ("description", 383)):
+        value = mode.get(key)
+        if (not isinstance(value, str) or not value or len(value.encode()) > limit or "\0" in value
+                or (key == "name" and re.search(r"[\r\n\t]", value))):
+            raise ValueError(f"invalid usb_mode.{key}")
+    if (mode.get("exclusive") is not True or mode.get("requires_host") is not True
+            or mode.get("remember") is not False):
+        raise ValueError("usb_mode requires exclusive=true, requires_host=true and remember=false")
+    for key in ("hide_from_apps", "requires_bmc_hci"):
+        if key in mode and not isinstance(mode[key], bool):
+            raise ValueError(f"invalid usb_mode.{key}")
+
+
 def package_record(path, kind, revision):
     slug = path.name
     if slug == "platform" or not re.fullmatch("[a-z][a-z0-9_-]{0,33}", slug):
@@ -63,6 +87,7 @@ def package_record(path, kind, revision):
         if (config["version"] != 2 or config["type"] not in ("fg", "fg_ext", "bg") or
                 exe not in files or "/" in exe or not os.access(path / exe, os.X_OK)):
             raise ValueError(f"invalid executable or config in {path}")
+        validate_usb_mode(config)
         version = str(config["app_ver"])
         if not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version) or len(version) > 31:
             raise ValueError(f"invalid app_ver in {path}")
@@ -117,7 +142,16 @@ def create_feed(feed, rows, system=False):
             with tempfile.TemporaryDirectory(dir=staged) as tree:
                 base = Path(tree)
                 sub = "app" if row["kind"] == "app" else "components"
-                shutil.copytree(directory, base / sub / row["id"])
+                staged_app = base / sub / row["id"]
+                shutil.copytree(directory, staged_app)
+                if row["kind"] == "app":
+                    config_path = staged_app / "appconfig.json"
+                    config = json.loads(config_path.read_bytes())
+                    if str(uuid.UUID(config["uuid"])) != row["uuid"]:
+                        raise ValueError(f"application UUID changed while packaging {directory}")
+                    if config["uuid"] != row["uuid"]:
+                        config["uuid"] = row["uuid"]
+                        dump(config_path, config)
                 for f in [base, *base.rglob("*")]:
                     if f.is_dir():
                         f.chmod(0o755)

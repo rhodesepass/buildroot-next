@@ -1,4 +1,5 @@
 #!/bin/sh
+. /usr/sbin/sd-root || exit 1
 #
 # /sd 挂载唯一入口: S01app 与 mdev 热插拔都走这里, flock 串行化
 # 用法: sdmount mount|umount|remount
@@ -14,7 +15,7 @@ LOCK=/var/run/sdmount.lock
 # SD 启动时系统本身在 SD 上, /sd 对应第四个 share 分区
 # (p3 是 overlay 数据分区, 归 preinit 管)
 sd_dev() {
-    if grep -q 'root=/dev/mmcblk0p2' /proc/cmdline; then
+    if sd_root; then
         echo /dev/mmcblk0p4
     else
         echo /dev/mmcblk0p1
@@ -35,16 +36,20 @@ do_umount() {
 do_mount() {
     DEV=$(sd_dev)
     [ -b "$DEV" ] || return 1
-    grep -q "^$DEV /sd " /proc/mounts && return 0
-    mkdir -p /sd
-    # 长文件名是盘上的 UTF-16。utf8=1 用内核自带转换，不依赖 NLS_UTF8。
-    # iocharset 留默认 iso8859-1。-t vfat：utf8 不是 msdos 的参数。
-    mount -t vfat -o utf8=1 "$DEV" /sd && mkdir -p /sd/app /sd/assets
+    if ! grep -q "^$DEV /sd " /proc/mounts; then
+        mkdir -p /sd || return 1
+        # 长文件名是盘上的 UTF-16。utf8=1 用内核自带转换，不依赖 NLS_UTF8。
+        # iocharset 留默认 iso8859-1。-t vfat：utf8 不是 msdos 的参数。
+        mount -t vfat -o utf8=1 "$DEV" /sd || return 1
+    fi
+    # 上一次挂载可能成功而建目录失败。持锁在原挂载补建，不卸卡或删除同名文件。
+    mkdir -p /sd/app /sd/assets
 }
 
 case "$1" in
     mount)
-        grep -q "^$(sd_dev) /sd " /proc/mounts && exit 0
+        grep -q "^$(sd_dev) /sd " /proc/mounts &&
+            [ -d /sd/app ] && [ -d /sd/assets ] && exit 0
         do_mount; rc=$? ;;
     umount)
         do_umount; rc=$? ;;

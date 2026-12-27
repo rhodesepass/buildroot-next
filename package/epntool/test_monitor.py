@@ -22,6 +22,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         class Client:
             is_connected = True
             services = Mock(get_characteristic=Mock(return_value=Mock(max_write_without_response_size=20)))
+            subscriptions = {}
 
             async def __aenter__(self):
                 return self
@@ -30,11 +31,16 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 pass
 
             async def start_notify(self, characteristic, callback):
+                self.subscriptions[characteristic] = callback
                 callback(None, b"APP-PROBE\r\n" if characteristic == epntool.UART_TX else b"BMC-PROBE\r\n")
 
             async def write_gatt_char(self, characteristic, data, **ignored):
                 if characteristic == epntool.UART_RX:
                     writes.append(data)
+                elif data == b"uart-replay":
+                    self.subscriptions[epntool.UART_TX](None, b"APP-PROBE\r\n")
+                elif data == b"log-replay":
+                    self.subscriptions[epntool.LOG](None, b"BMC-PROBE\r\n")
 
             async def read_gatt_char(self, characteristic):
                 return b"OK replay"

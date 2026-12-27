@@ -13,3 +13,8 @@ EPASS_IME_INSTALL_TARGET = NO
 EPASS_IME_CONF_OPTS = -DBUILD_TESTING=OFF
 
 $(eval $(cmake-package))
+
+# Font role paths are resolved during configuration.
+ifeq ($(BR2_PACKAGE_EPASS_IME),y)
+$(EPASS_IME_TARGET_CONFIGURE): $(EPASS_FONTS_TARGET_INSTALL_STAGING)
+endif

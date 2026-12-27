@@ -5,6 +5,7 @@
  * scan out" has to be answered on hardware, not from the driver source.
  *
  * Usage: cedrus-probe [/dev/videoN]
+ * Returns 1 if setup fails or any requested format is rejected or replaced.
  */
 #include <fcntl.h>
 #include <stdio.h>
@@ -65,7 +66,7 @@ static int try_capture(int fd, unsigned int pixfmt, int w, int h)
 		printf("   <-- NOT the format asked for");
 	printf("\n");
 
-	return 0;
+	return f.fmt.pix.pixelformat == pixfmt ? 0 : -1;
 }
 
 int main(int argc, char **argv)
@@ -73,7 +74,7 @@ int main(int argc, char **argv)
 	const char *path = argc > 1 ? argv[1] : "/dev/video0";
 	struct v4l2_capability cap;
 	struct v4l2_format out;
-	int fd;
+	int fd, failed;
 
 	fd = open(path, O_RDWR);
 	if (fd < 0) {
@@ -103,16 +104,17 @@ int main(int argc, char **argv)
 	out.fmt.pix.pixelformat = V4L2_PIX_FMT_H264_SLICE;
 	out.fmt.pix.sizeimage = 1024 * 1024;
 	out.fmt.pix.field = V4L2_FIELD_NONE;
-	printf("\nS_FMT OUTPUT H264_SLICE 1280x720: %s\n",
-	       ioctl(fd, VIDIOC_S_FMT, &out) < 0 ? "FAILED" : "ok");
+	failed = ioctl(fd, VIDIOC_S_FMT, &out) < 0 ||
+		 out.fmt.pix.pixelformat != V4L2_PIX_FMT_H264_SLICE;
+	printf("\nS_FMT OUTPUT H264_SLICE 1280x720: %s\n", failed ? "FAILED" : "ok");
 
 	printf("\nCAPTURE layouts for H.264 at 1280x720:\n");
-	try_capture(fd, V4L2_PIX_FMT_NV12, 1280, 720);
-	try_capture(fd, V4L2_PIX_FMT_NV12_32L32, 1280, 720);
+	failed |= try_capture(fd, V4L2_PIX_FMT_NV12, 1280, 720);
+	failed |= try_capture(fd, V4L2_PIX_FMT_NV12_32L32, 1280, 720);
 
 	printf("\nCAPTURE layouts at 720x1280 (panel-shaped):\n");
-	try_capture(fd, V4L2_PIX_FMT_NV12, 720, 1280);
+	failed |= try_capture(fd, V4L2_PIX_FMT_NV12, 720, 1280);
 
 	close(fd);
-	return 0;
+	return failed ? 1 : 0;
 }

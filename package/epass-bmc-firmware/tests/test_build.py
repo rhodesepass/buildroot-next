@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -13,6 +14,8 @@ from unittest.mock import patch
 
 
 PACKAGE = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(PACKAGE.parents[1] / "flasher/tests"))
+from firmware_fixtures import large_partition_table, unified_spl
 SPEC = importlib.util.spec_from_file_location("epass_bmc_build", PACKAGE / "build.py")
 builder = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(builder)
@@ -103,6 +106,10 @@ class BuildTests(unittest.TestCase):
         checksum = sum(struct.unpack("<256I", spl)) & 0xFFFFFFFF
         struct.pack_into("<I", spl, 12, checksum)
         (self.images / "srgnboot.bin").write_bytes(spl)
+        (self.images / "uopbridge").mkdir()
+        spl[-1] = 1
+        struct.pack_into("<I", spl, 12, (checksum + (1 << 24)) & 0xffffffff)
+        (self.images / "uopbridge/d1s-recovery-spl.bin").write_bytes(spl)
         self.write_app(builder.project_version(self.revision))
         self.args = SimpleNamespace(source=self.source, images=self.images, sdk=self.sdk,
                                     sdk_lock=self.sdk_lock, cmake="/private/bin/cmake",
@@ -112,14 +119,19 @@ class BuildTests(unittest.TestCase):
                                     uopbridge_image=self.images / "uopbridge/d1s-recovery-spl.bin",
                                     srgnboot_image=self.images / "srgnboot.bin")
 
-    def write_app(self, version, embed=True):
+    def write_app(self, version, embed=True, marker=b""):
         desc = bytearray(256)
         struct.pack_into("<I", desc, 0, 0xABCD5432)
         struct.pack_into("<32s32s", desc, 16, version.encode(), b"epass_bmc")
         desc[144:176] = hashlib.sha256((self.work / "epass_bmc.elf").read_bytes()).digest()
+        if marker:
+            desc += marker.ljust(16, b"\0")
         if embed:
-            desc += (self.images / "srgnboot.bin").read_bytes()
+            spl = (self.images / "srgnboot.bin").read_bytes()
+            desc += spl
             desc += (self.images / "ch32-touch.bin").read_bytes()
+            if spl[48:52] != b"SC8S":
+                desc += (self.images / "uopbridge/d1s-recovery-spl.bin").read_bytes()
         (self.work / "epass_bmc.bin").write_bytes(firmware(desc))
 
     def lock_source(self):
@@ -134,6 +146,30 @@ class BuildTests(unittest.TestCase):
 
     def test_source_lock_valid_and_build_outputs_excluded(self):
         self.assertEqual(builder.check_source(self.source, self.source_lock), sha(self.source_lock.read_bytes()))
+
+    def test_phone_migration_version_allowlist(self):
+        helper = builder.load_module("esp_check", PACKAGE.parents[1] / "flasher/flash_esp.py")
+        esp = self.images / "esp"
+        esp.mkdir()
+        (esp / "bootloader.bin").write_bytes(b"loader")
+        table = esp / "partition-table.bin"
+        version = builder.project_version(self.revision)
+        with patch.multiple(builder, OLD_LOADER=sha(b"loader"), OLD_TABLE=sha(b"old"), NEW_TABLE=sha(b"new")):
+            for tag, data in ((b"", b"old"), (b"EPN-LAY2", b"new")):
+                self.write_app(version, marker=tag)
+                shutil.copyfile(self.work / "epass_bmc.bin", esp / "epass_bmc.bin")
+                table.write_bytes(data)
+                self.assertEqual(builder.legacy_version(self.images, helper), version)
+                for invalid in (b"unknown", b"old" if tag else b"new"):
+                    table.write_bytes(invalid)
+                    with self.assertRaises(ValueError):
+                        builder.legacy_version(self.images, helper)
+            table.write_bytes(b"new")
+            for invalid, marker in (("local-dev", b"EPN-LAY2"), (version, b"EPN-MIG2")):
+                self.write_app(invalid, marker=marker)
+                shutil.copyfile(self.work / "epass_bmc.bin", esp / "epass_bmc.bin")
+                with self.assertRaises(ValueError):
+                    builder.legacy_version(self.images, helper)
 
     def test_git_tree_assets_are_locked_and_generated_metadata_excluded(self):
         for name in ("README.md", "docs/interfaces.md", "tests/test_client.py", "main/fel_spl.bin",
@@ -384,6 +420,7 @@ show:
                          {0: "bootloader.bin", 0x8000: "partition-table.bin", 0xF000: "ota_data_initial.bin",
                           0x20000: "epass_bmc.bin"})
         self.assertEqual(layout["write_flash_args"], self.layout["write_flash_args"])
+        self.assertEqual(manifest["recovery_spl_sha256"], sha(self.args.uopbridge_image.read_bytes()))
         self.assertEqual(manifest["srgnboot_sha256"], sha(self.args.srgnboot_image.read_bytes()))
         self.assertNotIn("d1s_spl.bin", layout["flash_files"].values())
 
@@ -409,6 +446,25 @@ show:
         with self.assertRaisesRegex(ValueError, "OTA slot"):
             builder.install(self.args)
 
+    def test_large_layout_requires_marker_and_ota_zero_at_high_address(self):
+        (self.work / "partition_table/partition-table.bin").write_bytes(large_partition_table())
+        with self.assertRaisesRegex(ValueError, "旧版 BMC"):
+            builder.install(self.args)
+        self.write_app(builder.project_version(self.revision), marker=b"EPN-LAY2")
+        path = self.work / "epass_bmc.bin"
+        path.write_bytes(path.read_bytes().ljust(0x1e0000, b"\xff"))
+        with self.assertRaisesRegex(ValueError, "flasher_args"):
+            builder.install(self.args)
+        files = self.layout["flash_files"]
+        files["0x220000"] = files.pop("0x20000")
+        self.write_layout()
+        builder.install(self.args)
+        release = json.loads((self.images / "esp/manifest.json").read_bytes())
+        self.assertEqual((release["bmc_layout"], release["bmc_bytes"]), (2, 0x1e0000))
+        path.write_bytes(path.read_bytes() + b"\xff")
+        with self.assertRaisesRegex(ValueError, "OTA slot"):
+            builder.install(self.args)
+
     def test_initial_metadata_size_checked(self):
         (self.work / "ota_data_initial.bin").write_bytes(b"\xff" * 4096)
         with self.assertRaisesRegex(ValueError, "metadata"):
@@ -426,6 +482,77 @@ show:
                 self.write_layout()
                 with self.assertRaises(ValueError):
                     builder.install(self.args)
+
+    def test_recovery_rebuild_invalidates_bmc(self):
+        makefile = self.root / "Makefile"
+        makefile.write_text(f"""BR2_PACKAGE_EPASS_BMC_FIRMWARE = y
+EPASS_BMC_FIRMWARE_TARGET_BUILD = built
+include {PACKAGE}/epass-bmc-firmware.mk
+UOPBRIDGE_TARGET_INSTALL_IMAGES = recovery
+SRGNBOOT_TARGET_INSTALL_IMAGES = normal
+CH32_TOUCH_FIRMWARE_TARGET_INSTALL_IMAGES = touch
+built:
+	@echo rebuild
+	@touch built
+""")
+        files = [self.root / name for name in ("recovery", "normal", "touch", "built")]
+        for file in files:
+            file.touch()
+            os.utime(file, (12345, 12345))
+        def run():
+            return subprocess.check_output(["make", "-s", "-j2", "built"], cwd=self.root, text=True)
+        self.assertEqual(run(), "")
+        for file in files[:-1]:
+            os.utime(self.root / "built", (12345, 12345))
+            os.utime(file, (12346, 12346))
+            self.assertEqual(run(), "rebuild\n")
+            self.assertEqual(run(), "")
+            os.utime(file, (12345, 12345))
+
+    def test_unified_build_without_standalone_recovery(self):
+        spl, bridge = unified_spl(hashlib.sha256((self.images / "ch32-touch.bin").read_bytes()).digest())
+        self.args.srgnboot_image.write_bytes(spl)
+        self.args.uopbridge_image.unlink()
+        path = self.images / "uopbridge/bridge-srgncity.bin"
+        path.write_bytes(bridge)
+        self.write_app(builder.project_version(self.revision))
+        with patch.object(builder.subprocess, "run") as run:
+            builder.build(self.args)
+            self.assertIn("-DEPASS_UOPBRIDGE_IMAGE=", run.call_args_list[0].args[0])
+        builder.install(self.args)
+        metadata = json.loads((self.images / "esp/manifest.json").read_bytes())
+        self.assertNotIn("recovery_spl_sha256", metadata)
+        self.assertEqual(metadata["recovery_bridge_sha256"], sha(bridge))
+        path.write_bytes(bridge + b"x")
+        with self.assertRaisesRegex(ValueError, "bridge"):
+            builder.install(self.args)
+
+    def test_recovery_corruption_rejected_before_install(self):
+        original = self.args.uopbridge_image.read_bytes()
+        for data in (b"", original[:-1], original[:-1] + b"X"):
+            self.args.uopbridge_image.write_bytes(data)
+            with self.assertRaisesRegex(ValueError, "recovery SPL"):
+                builder.install(self.args)
+            self.assertFalse((self.images / "esp/manifest.json").exists())
+
+    def test_new_recovery_requires_matching_app_before_publish(self):
+        builder.install(self.args)
+        published = self.images / "esp"
+        original = {p.name: p.read_bytes() for p in published.iterdir()}
+        replacement = bytearray(self.args.uopbridge_image.read_bytes())
+        replacement[-1] = 2
+        struct.pack_into("<I", replacement, 12, 0x5F0A6C39)
+        struct.pack_into("<I", replacement, 12, sum(struct.unpack("<256I", replacement)) & 0xffffffff)
+        self.args.uopbridge_image.write_bytes(replacement)
+        with self.assertRaisesRegex(ValueError, "does not contain.*recovery SPL"):
+            builder.install(self.args)
+        self.assertEqual({p.name: p.read_bytes() for p in published.iterdir()}, original)
+
+        self.write_app(builder.project_version(self.revision))
+        builder.install(self.args)
+        manifest = json.loads((published / "manifest.json").read_text())
+        self.assertEqual(manifest["recovery_spl_sha256"], sha(replacement))
+        self.assertIn(replacement, (published / "epass_bmc.bin").read_bytes())
 
     def test_invalid_spl_rejected(self):
         self.args.srgnboot_image.write_bytes(b"not a sunxi SPL")

@@ -1,0 +1,13 @@
+# Source this helper before interpreting the external slot as a system disk.
+sd_root() (
+    read -r cmdline < /proc/cmdline || return 1
+    root=
+    set -f
+    for arg in $cmdline; do
+        case "$arg" in root=*) root=${arg#root=} ;; esac
+    done
+    [ "$root" = /dev/mmcblk0p2 ] || return 1
+    # Validate the backing device as well. /rom holds the original root after pivot.
+    read -r dev < /sys/class/block/mmcblk0p2/dev || return 1
+    grep -Eq "^[0-9]+ [0-9]+ $dev / (/|/rom) " /proc/self/mountinfo
+)

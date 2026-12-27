@@ -49,16 +49,40 @@ USB 由刷写脚本通过 FEL 信箱传入所选文件大小，OTA 从 BEGIN 帧
 ```
 
 ESP 已有分区表时，工具更新活动应用槽，保留分区表、OTA 选槽数据和 storage。
+主机按 ESP 实读表及 OTA 子类型选择目标。旧表的两槽从 `0x20000` 和 `0x1a0000`
+开始，各 `0x180000` 字节。新表按地址先放 ota_1（`0x40000`），再放 ota_0
+（`0x220000`），各 `0x1e0000` 字节。首次安装新表时从 ota_0 启动。
+发现未知布局、分区重叠或镜像超出设备槽容量时停止。常规工具拒绝过渡固件，
+新表只接收偏移 288 处含 `EPN-LAY2` 的 BMC。旧表可以接收能装入原槽的新版 BMC。
+
+`SC8L` 和 `SC8S` 是首级里的开机图协议标识，独立于分区表版本。前者将图片拼入 eGON，
+后者用 SPI0 按需读取，压缩图可用 65,536 字节。USB 更新先检查活动应用内的首级，
+`SC8S` 还需检查其内嵌的救援桥。写图后用长度和 CRC32 核对实际启动图。
+
+直接从 FEL 启动时无法在写入 NAND 前确认 ESP 分区。大于 `0x180000` 字节的
+BMC 请用 `--no-system` 单独更新。已开机的设备可用 epntool 从 APP USB 或 BLE
+核对槽容量后组合更新。出厂重置会清除设备数据并按发布表重新初始化。
+
 完整刷写 opensbi、boot、rootfs 并同时更新 ESP 时，先核对镜像、分区表和 OTA 选槽数据，
 再清除上次 OTA 遗留的 `app_ota/pending`。该操作只把置位的 U8 键标为已删除，
 不擦除 NVS 扇区，并回读整个 NVS 核对差异。仅刷 BMC、Logo 或部分 NAND 时保留此标志。
-分区表扇区全为 FF 时，同时选择 ESP 应用和 bootloader 即可首刷。工具使用发布包的
-`partition-table.bin` 和 `ota_data_initial.bin`，完成镜像回读后写入分区表。
+分区表扇区全为 FF 时，首刷必须同时提供 ESP 应用、bootloader 及同目录的
+`partition-table.bin` 和 `ota_data_initial.bin`，初始选槽必须指向 `ota_0`。
+文件齐全时工具会在请求下载前预检，完成镜像回读后才写入分区表。
+缺少初始文件时，普通更新仅适用于已有布局的设备。空片会在写入前停止。
+
+每次进入 FEL 时，工具都会重新确认 D1/F133 芯片与原 USB 端口。单个 FEL 阶段中 USB 设备重新枚举时会停止写入。请保持原 USB 线连接，排除多台设备同时进入 FEL 的情况，核对目标后再继续。
+
+普通 USB 桥进入 ESP 下载模式后，如果在首次写入前连接或切换波特率失败，工具只会向同一端口、同一次枚举的原桥请求恢复启动。请检查设备重新上线及运行版本。若已经开始写入或回读失败，保持供电并用原桥修复。
+
 空片及出厂全擦可加 `--initial-model "ArkEPassNext R0.6"`。工具从发布分区表获取 NVS 范围，使用 ESP-IDF 的 `esp_idf_nvs_partition_gen` 生成 `bootinfo/model` 并回读。已有设备沿用原 NVS。如需对已有设备单独设置型号，使用 `epntool model set "ArkEPassNext R0.6"`，或在升级命令中加 `epntool flash` 的 `--model` 参数。
 
 上层 `epntool flash` 默认同时写入 ESP 的发布 Logo。直接调用此脚本时可用
 `--boot-logo output/images/boot-logo.c8.gz --esp-port /dev/ttyACM0`
 选择这项操作。只写 Logo 可同时指定 `--no-system`。
+旧表保留 `0x320000` 至 `0x39ffff` 的双区更新，兼容原 `d1s_spl` 与未登记空洞。
+新表的 `0x2f000` 为独立记录扇区。先使旧记录失效，在 `0x30000` 写入至多 64 KiB
+图像并完整回读，最后写记录和有效标记。中断后可不带自定义图启动。
 
 系统需要 xfel/dfu-util。外设桥接镜像默认取 `images/uopbridge/bridge-srgncity.bin`，
 由 Buildroot 的 `uopbridge` 包生成。使用 `--bridge-bin` 指定其他桥接镜像。
@@ -115,6 +139,8 @@ overlay 或 data；不支持 wipe/scrub、修改设备身份。
 
 `--esp/--no-esp` 独立控制 ESP 应用更新，默认关闭。默认应用路径同 USB；
 需要设备已安装支持 bmc target 7 的固件，首次启用仍需 USB。
+BLE 从 `device-info`、HTTP 从 `/v1/bmc/firmware` 读取布局及槽容量。
+旧固件缺少这两个字段时采用旧槽上限。布局未知、字段不一致或正处于迁移中时停止传输。
 正常开机后单独通过 Wi-Fi 更新 ESP 时，
 主机查询运行槽和待启动槽，向 `/v1/bmc/firmware` 发送镜像。Linux 主机一次
 发送 1 KiB，等待 TCP 确认，限制擦写期间的在途数据。仅在设备返回
@@ -145,6 +171,8 @@ ESP 重启后原 Wi-Fi/token 失效，重新通过 BLE 配网后，可使用
 ## rootfs 和用户软件
 
 `rootfs` 目标写只读 UBI 镜像。换版时 preinit 隔离 `/overlay/system/current` 中的旧修改，保留 `/overlay/persist` 与 `/overlay/packages`。用 `epntool package list` 了解各应用的来源与实际选用版本。独立应用和组件由 Linux 上的 apk-tools 3 安装，固件维护环境不操作用户目录。
+
+分帧更新可通过已配对的 `epntool ota-status` 独立核对设备状态。请保存最后一份 END 回执。若提交回复丢失，先确认原设备的会话和目标，再使用 `epntool ota-finish` 确认提交。已提交但未重启的 BMC 更新可通过 `epntool ota-reboot` 恢复。命令参数见 [epntool 的分帧 OTA 说明](../package/epntool/README.md#分帧-ota-提交确认和延迟重启)。直传 ESP 备用槽使用独立 Wi-Fi 固件接口。
 
 ## 验证
 

@@ -14,7 +14,8 @@
  *     reads whatever G_FMT reports and handles both layouts.
  *
  * Usage: rot-probe [angle] [hflip] [vflip] [dumpfile]
- * Exit:  0 verdict printed, 1 setup failed, 2 hardware did not finish.
+ * Exit:  0 known result and complete dump, 1 setup failed,
+ *        2 hardware, classification or dump failed.
  */
 #include <fcntl.h>
 #include <poll.h>
@@ -313,7 +314,7 @@ int main(int argc, char **argv)
 	struct pollfd pfd;
 	char path[32], cc[5];
 	unsigned int cap_w, cap_h;
-	int perm[4], i, fd, type, rc;
+	int perm[4], i, fd, type, rc, failed = 0;
 
 	memset(&src, 0, sizeof(src));
 	memset(&dst, 0, sizeof(dst));
@@ -427,11 +428,16 @@ int main(int argc, char **argv)
 
 	for (i = 0; i < 4; i++)
 		if (perm[i] < 0) {
+			failed = 1;
 			printf("VERDICT=GARBAGE\n");
 			break;
 		}
-	if (i == 4)
-		printf("VERDICT=%s\n", verdict(perm));
+	if (i == 4) {
+		const char *result = verdict(perm);
+		if (!strcmp(result, "UNKNOWN"))
+			failed = 1;
+		printf("VERDICT=%s\n", result);
+	}
 
 	/*
 	 * What the hardware actually wrote into the chroma area, regardless of
@@ -452,6 +458,8 @@ int main(int argc, char **argv)
 		int planar = (c[0] == c[1] && c[1] == c[2] &&
 			      c[uplane] == 0xC0 && c[uplane + 1] == 0xC0);
 
+		if (!alt && !planar)
+			failed = 1;
 		printf("chroma head:");
 		for (i = 0; i < 8; i++)
 			printf(" %02x", c[i]);
@@ -479,15 +487,25 @@ int main(int argc, char **argv)
 	if (dumpfile) {
 		int df = open(dumpfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
 
-		if (df >= 0) {
-			if (write(df, dst.luma.base, dst.sizeimage) < 0)
+		if (df < 0) {
+			perror(dumpfile);
+			failed = 1;
+		} else {
+			ssize_t n = write(df, dst.luma.base, dst.sizeimage);
+			if (n < 0)
 				perror("write");
-			close(df);
-			printf("dumped %u bytes to %s\n", dst.sizeimage,
-			       dumpfile);
+			else if ((size_t)n != dst.sizeimage)
+				fprintf(stderr, "short dump: %zd/%u bytes\n", n, dst.sizeimage);
+			int closed = close(df);
+			if (closed)
+				perror("close dump");
+			if (n < 0 || (size_t)n != dst.sizeimage || closed)
+				failed = 1;
+			else
+				printf("dumped %zd bytes to %s\n", n, dumpfile);
 		}
 	}
 
 	close(fd);
-	return 0;
+	return failed ? 2 : 0;
 }

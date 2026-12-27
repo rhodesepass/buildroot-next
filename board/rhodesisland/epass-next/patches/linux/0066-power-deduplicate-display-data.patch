@@ -1,0 +1,53 @@
+Subject: [PATCH] power: acknowledge repeated ePass display data only once
+
+diff --git a/drivers/power/supply/epass_bmc.c b/drivers/power/supply/epass_bmc.c
+index f7e4be3..079ba5f 100644
+--- a/drivers/power/supply/epass_bmc.c
++++ b/drivers/power/supply/epass_bmc.c
+@@ -134,6 +134,7 @@ struct epass_bmc {
+ 	u32 stream_session;
+ 	u32 stream_epoch;
+ 	u32 stream_active_id;
++	u32 stream_data_serial;
+ 	u32 stream_pos;
+ 	u32 stream_len;
+ 	u32 stream_ack;
+@@ -988,8 +989,10 @@ static int bmc_stream_notify_locked(struct epass_bmc *bmc, bool open)
+ 	else
+ 		strscpy(cmd, "stream-close", sizeof(cmd));
+ 	ret = bmc_exchange(bmc, BMC_CONTROL, cmd);
+-	if (!ret)
++	if (!ret) {
+ 		bmc->stream_epoch = open ? bmc->epoch : 0;
++		bmc->stream_data_serial = 0;
++	}
+ 	return ret;
+ }
+
+@@ -1067,14 +1070,24 @@ static int bmc_stream_poll_locked(struct epass_bmc *bmc)
+ 		if (bmc->stream_reader_dirty)
+ 			bmc->stream_boundary = true;
+ 		bmc->stream_active_id = stream_id;
++		bmc->stream_data_serial = 0;
+ 	} else if (op == BMC_STM_DATA && payload_len) {
+-		if (stream_id != bmc->stream_active_id || bmc->stream_eof ||
+-		    bmc->stream_pos != bmc->stream_len) {
++		if (stream_id != bmc->stream_active_id || bmc->stream_eof) {
++			status = EPIPE;
++		} else if (serial == bmc->stream_data_serial) {
++			/* A lost reply retries the same DATA after userspace may
++			 * have drained the buffer. Acknowledge without rewinding.
++			 */
++			if (payload_len != bmc->stream_len ||
++			    memcmp(bmc->stream_buf, req + BMC_STM_HEADER, payload_len))
++				status = EPROTO;
++		} else if (bmc->stream_pos != bmc->stream_len) {
+ 			status = EPIPE;
+ 		} else {
+ 			memcpy(bmc->stream_buf, req + BMC_STM_HEADER, payload_len);
+ 			bmc->stream_pos = 0;
+ 			bmc->stream_len = payload_len;
++			bmc->stream_data_serial = serial;
+ 		}
+ 	} else if (op == BMC_STM_END && !payload_len) {
+ 		if (stream_id == bmc->stream_active_id) {

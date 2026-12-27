@@ -41,6 +41,9 @@
 #ifndef EPASSCTL_PATH
 #define EPASSCTL_PATH "/usr/bin/epassctl"
 #endif
+#ifndef EPASS_CATALOG_PATH
+#define EPASS_CATALOG_PATH "/run/epass-packages/catalog.json"
+#endif
 #ifndef EPASS_APP_PATH
 #define EPASS_APP_PATH "/run/epass-packages/live/drm_app/app_720"
 #endif
@@ -400,36 +403,66 @@ static int material_capacity(uint8_t *out, size_t *length)
     return 0;
 }
 
+/* The low word is the visible ordinal. A marked high word binds it to the
+ * same mounted directory and the same ordered names, even on coarse FAT
+ * timestamps. The cursor is opaque to clients and always fits an int64_t. */
+static uint32_t page_hash(uint32_t hash, const void *data, size_t length)
+{
+    const uint8_t *p = data;
+    while (length--) hash = (hash ^ *p++) * 16777619u;
+    return hash;
+}
+
 static int directory(const struct file_ref *ref, uint64_t offset, uint32_t limit, uint8_t *out,
                      size_t *length, uint64_t *next)
 {
+    *length = 0;
+    *next = offset;
+    uint32_t skip = (uint32_t)offset;
+    if (offset && (offset >> 62 != 1 || !skip)) return ESTALE;
     int fd = open_read(ref, O_DIRECTORY);
     if (fd < 0) return errno;
     DIR *dir = fdopendir(fd);
     if (!dir) { int err = errno; close(fd); return err; }
-    uint64_t index = 0;
-    int error = 0;
-    *length = 0;
-    *next = offset;
+    struct stat before, after;
+    int mount = mount_id(fd);
+    int error = mount < 0 ? EIO : fstat(fd, &before) ? errno : 0;
+    if (error) { closedir(dir); return error; }
+    uint32_t version = page_hash(2166136261u, &mount, sizeof(mount));
+    version = page_hash(version, &before.st_dev, sizeof(before.st_dev));
+    version = page_hash(version, &before.st_ino, sizeof(before.st_ino));
+    uint32_t index = 0, end = skip;
+    bool full = false;
     for (;;) {
         errno = 0;
         struct dirent *entry = readdir(dir);
         if (!entry) { error = errno; break; }
         if (!strcmp(entry->d_name, ".") || !strcmp(entry->d_name, "..")) continue;
         if (!strcmp(entry->d_name, UPLOAD_DIR) && is_stage_directory(dirfd(dir))) continue;
-        if (index++ < offset) continue;
         size_t n = strlen(entry->d_name);
-        if (n + 2 > limit - *length) {
-            if (!*length) error = EMSGSIZE;
-            break;
-        }
+        version = page_hash(version, entry->d_name, n + 1);
+        if (index == UINT32_MAX) { error = EOVERFLOW; break; }
+        if (++index <= skip || full) continue;
+        if (n + 2 > limit - *length) { full = true; continue; }
         out[*length] = n;
         out[*length + 1] = n >> 8;
         memcpy(out + *length + 2, entry->d_name, n);
         *length += n + 2;
-        *next = index;
+        end = index;
+    }
+    version = 0x40000000u | (version & 0x3fffffffu);
+    if (!error) {
+        if (fstat(fd, &after)) error = errno;
+        else if (before.st_mtim.tv_sec != after.st_mtim.tv_sec ||
+                 before.st_mtim.tv_nsec != after.st_mtim.tv_nsec ||
+                 before.st_ctim.tv_sec != after.st_ctim.tv_sec ||
+                 before.st_ctim.tv_nsec != after.st_ctim.tv_nsec ||
+                 skip > index || (offset && (uint32_t)(offset >> 32) != version)) error = ESTALE;
+        else if (full && !*length) error = EMSGSIZE;
     }
     closedir(dir);
+    if (error) *length = 0;
+    else if (*length) *next = ((uint64_t)version << 32) | end;
     return error;
 }
 
@@ -470,6 +503,10 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
     bool staged = upload_path(path);
     if (staged) expire_uploads(false);
     struct upload *upload = staged ? lookup_upload(path) : NULL;
+    if (upload && upload->cancelling && op != FS_CANCEL_UPLOAD && op != FS_REMOVE) {
+        error = ENOENT;
+        goto done;
+    }
     bool file_op = (op >= FS_STAT && op <= FS_TRUNCATE) || op == FS_CREATE_EXCL || op == FS_BIND_UPLOAD;
     bool reading = op == FS_STAT || op == FS_LIST || op == FS_READ;
     if (file_op && !(upload && op == FS_REMOVE)) {
@@ -506,10 +543,23 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         break;
 #endif
     case FS_WIFI_DISPLAY: {
-        if (strcmp(path, "/") || offset || stdio_mode) { error = EINVAL; break; }
-        if (access("/usr/bin/epass-remote-disp", X_OK)) { error = errno; break; }
-        char *const argv[] = {"epassctl", "app", "exit", "6", NULL};
-        error = fixed_command(EPASSCTL_PATH, argv, NULL, 0);
+        /* Older receivers must refuse the handoff before the menu exits. */
+        char *epoch = path + sizeof("/managed/") - 1;
+        if (stdio_mode || offset || path_length != 17 || strncmp(path, "/managed/", 9) ||
+            strspn(epoch, "0123456789abcdef") != 8 || !strcmp(epoch, "00000000")) {
+            error = EINVAL;
+            break;
+        }
+        char *prepare[] = {"epass-remote-disp", "--prepare-wifi", epoch, NULL};
+        error = fixed_command("/usr/bin/epass-remote-disp", prepare, NULL, 0);
+        if (!error) {
+            char *const argv[] = {"epassctl", "app", "exit", "6", NULL};
+            error = fixed_command(EPASSCTL_PATH, argv, NULL, 0);
+            if (error) {
+                prepare[1] = "--cancel-wifi";
+                fixed_command("/usr/bin/epass-remote-disp", prepare, NULL, 0);
+            }
+        }
         break;
     }
     case FS_POWER:
@@ -565,6 +615,21 @@ static size_t execute(const uint8_t *input, size_t length, uint8_t *out)
         break;
     case FS_STAT:
         if (upload ? fstat(upload->file, &status) : fstatat(src.dir, src.name, &status, AT_SYMLINK_NOFOLLOW)) { error = errno; break; }
+        /* Wireless readers require a regular file and its exact size.
+         * Only the manager's public alias represents a catalog snapshot. */
+        if (S_ISLNK(status.st_mode) && !strcmp(path, EPASS_CATALOG_PATH)) {
+            static const char snapshot[] = "live/catalog.json";
+            char link[sizeof(snapshot)];
+            ssize_t n = readlinkat(src.dir, src.name, link, sizeof(link));
+            if (n < 0) { error = errno; break; }
+            if (n == (ssize_t)sizeof(snapshot) - 1 && !memcmp(link, snapshot, n)) {
+                int live = openat(src.dir, "live", O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+                if (live < 0) { error = errno; break; }
+                if (fstatat(live, "catalog.json", &status, AT_SYMLINK_NOFOLLOW)) error = errno;
+                close(live);
+                if (error) break;
+            }
+        }
 stat_reply:
         put64(out + HEADER, status.st_size);
         put64(out + HEADER + 8, status.st_mtime);
@@ -777,35 +842,47 @@ int main(int argc, char **argv)
         }
         if (n < ENVELOPE) continue;
         /* A lost SPI ACK must resend the result without repeating a rename or delete. */
+        uint8_t rejected[ENVELOPE + HEADER];
+        uint8_t *reply = output;
         if (cached_length < ENVELOPE || memcmp(input, cached_input, ENVELOPE)) {
             memcpy(output, input, ENVELOPE);
             output_length = ENVELOPE + execute(input + ENVELOPE, n - ENVELOPE, output + ENVELOPE);
             memcpy(cached_input, input, n);
             cached_length = n;
         } else if ((size_t)n != cached_length || memcmp(input, cached_input, n)) {
-            fprintf(stderr, "epnfiles: 同一事务收到不同内容\n");
-            return 1;
+            /* Reject only this request. Keep the original reply for a genuine retry. */
+            reply = rejected;
+            memcpy(reply, input, ENVELOPE);
+            memset(reply + ENVELOPE, 0, HEADER);
+            put32(reply + ENVELOPE, MAGIC);
+            reply[ENVELOPE + 4] = 1;
+            if (n >= ENVELOPE + HEADER) {
+                memcpy(reply + ENVELOPE + 6, input + ENVELOPE + 6, 6);
+                memcpy(reply + ENVELOPE + 16, input + ENVELOPE + 16, 8);
+            }
+            put32(reply + ENVELOPE + 12, EPROTO);
         }
+        size_t reply_length = reply == rejected ? sizeof(rejected) : output_length;
         if (stdio_mode) {
-            put32(prefix, output_length);
-            if (exact_write(1, prefix, 4) || exact_write(1, output, output_length)) return 1;
+            put32(prefix, reply_length);
+            if (exact_write(1, prefix, 4) || exact_write(1, reply, reply_length)) return 1;
         } else {
-            ssize_t written = write(channel, output, output_length);
-            if (written < 0 && errno == EMSGSIZE && output_length > 1948 + ENVELOPE) {
+            ssize_t written = write(channel, reply, reply_length);
+            if (written < 0 && errno == EMSGSIZE && reply_length > 1948 + ENVELOPE) {
                 put32(output + ENVELOPE + 12, EMSGSIZE);
                 put64(output + ENVELOPE + 16, get64(input + ENVELOPE + 16));
                 put32(output + ENVELOPE + 24, 0);
-                output_length = ENVELOPE + HEADER;
-                written = write(channel, output, output_length);
+                reply_length = output_length = ENVELOPE + HEADER;
+                written = write(channel, reply, reply_length);
             }
-            if (written != (ssize_t)output_length) {
+            if (written != (ssize_t)reply_length) {
                 if (written >= 0) errno = EIO;
                 int error = errno;
                 perror("epnfiles reply");
                 close_channel(&channel);
                 wait_after_error(error);
-            } else if (get32(output + ENVELOPE + 12) == 0 &&
-                       output[ENVELOPE + 6] == FS_POWER && output[ENVELOPE + 7] == 0) {
+            } else if (get32(reply + ENVELOPE + 12) == 0 &&
+                       reply[ENVELOPE + 6] == FS_POWER && reply[ENVELOPE + 7] == 0) {
                 /* The SPI controller needs a poll to deliver the completed EFS reply to BLE. */
                 sleep(1);
                 kill(1, SIGUSR2);

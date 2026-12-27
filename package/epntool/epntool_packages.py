@@ -1,4 +1,5 @@
 """USB client for the board's EPPK transaction API."""
+from copy import copy
 import hashlib
 import json
 from pathlib import Path
@@ -10,7 +11,7 @@ import tempfile
 import time
 import zipfile
 
-from epntool_device import UsbSession
+from epntool_device import UsbAbsent, UsbSession
 from epntool_compat import PLATFORM, SCHEMA, compatibility, matches
 
 
@@ -57,19 +58,26 @@ def catalog(session):
 
 
 def result(args, job):
+    args = copy(args)
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         try:
             with UsbSession(args) as session:
+                # Bind before the first query: a lost response must not allow
+                # the next attempt to pick a different board.
+                if not args.serial:
+                    args.serial = session.reconnect_serial()
                 status = request(session, action="poll", job=job)
-        except (OSError, RuntimeError) as exc:
-            if "未找到" not in str(exc) and "无法唯一确定" not in str(exc) and not isinstance(exc, OSError):
-                raise
+        except UsbAbsent:
+            pass
+        except OSError:
+            if not args.serial:
+                raise  # No known identity. Do not switch boards after a failed open.
         else:
             if not status["pending"]:
                 return status
         time.sleep(0.5)
-    raise TimeoutError(f"设备未确认，重连后运行 epntool package poll {job}")
+    raise TimeoutError(f"设备未确认，请重连原设备后运行 epntool package poll {job} --serial <原设备序列号>")
 
 
 def verify_release(images, selected, *, contents=None):
@@ -107,11 +115,16 @@ def retired(session, args):
         raise ValueError("使用 --output 指定尚不存在的 tar.gz 文件")
     archive = "/overlay/.export-" + secrets.token_hex(16) + ".tar.gz"
     try:
-        session.command(f"cd {base} && tar czf {archive} {name}")
+        # The board ships gzip separately. An archive of a partial tar stream
+        # can still pass both gzip and the transfer checksum.
+        session.command(f"set -o pipefail && cd {base} && tar cf - {name} | gzip > {archive}")
         with tempfile.TemporaryDirectory(dir=args.output.parent) as tmp:
             target = Path(tmp)/"retired.tar.gz"
             session.client.file_get(archive,target)
-            if session.command(f"sha256sum {archive}").split()[0] != hashlib.sha256(target.read_bytes()).hexdigest():
+            remote = session.command(f"sha256sum {archive}").split()
+            with target.open("rb") as data:
+                digest = hashlib.file_digest(data, "sha256").hexdigest()
+            if not remote or remote[0] != digest:
                 raise RuntimeError("导出文件校验失败")
             target.rename(args.output)
     finally:
@@ -179,6 +192,30 @@ def verify_system_images(manifest):
             raise ValueError(f"整机包缺少有效的 {name} 或构建标识不一致，请重新构建")
 
 
+def bmc_release_fields(archive, manifest):
+    from epntool import backend
+    helper = backend("flash_esp")
+    app_name, table_name = "esp/epass_bmc.bin", "esp/partition-table.bin"
+    firmware = manifest.get("esp_firmware", {})
+    fields = {k: firmware[k] for k in ("bmc_layout","bmc_bytes") if k in firmware}
+    names = [k for k,v in manifest["artifacts"].items() if v.get("ota_target") == "bmc"]
+    if not names and not fields and app_name not in manifest["artifacts"]:
+        return {}
+    if names != [app_name] or app_name not in archive.namelist() or archive.getinfo(app_name).file_size > helper.LARGE_LIMIT:
+        raise ValueError("BMC 制品或镜像长度无效")
+    app = helper.validate_firmware(app_name, role="app", data=archive.read(app_name))
+    if table_name in manifest["artifacts"]:
+        actual = helper.release_bmc_fields(archive.read(table_name), app)
+    else:
+        if app[288:296] == helper.LAYOUT_MARKER:
+            raise ValueError("新版 BMC 缺少分区表")
+        helper.validate_app_target(app, 1)
+        actual = {}
+    if fields != actual or any(type(n) is not int for n in fields.values()):
+        raise ValueError("BMC 分区布局或镜像字节数与发布清单不一致")
+    return actual
+
+
 def bundle(images, output):
     if not output or output.exists():
         raise ValueError("使用 --output 指定尚不存在的 zip 文件")
@@ -204,6 +241,7 @@ def bundle(images, output):
             packed, items = release_catalog(archive)
             if packed != manifest:
                 raise ValueError("打包期间发布清单发生变化")
+            bmc_release_fields(archive, packed)
             for name, row in packed["artifacts"].items():
                 with archive.open(name) as payload:
                     if (archive.getinfo(name).file_size != row["bytes"] or
@@ -316,6 +354,11 @@ def use_feed(args, images, feed, versions=None):
                     raise ValueError("包摘要不匹配")
             if local.suffix.lower() != ".eppk":
                 raise ValueError("请选择 .eppk 软件包")
+        # Poll only the USB device which accepted this job. Refuse to
+        # prepare anything if a reconnect cannot be tied to this session.
+        target = copy(args)
+        if not target.serial:
+            target.serial = session.reconnect_serial()
         job = secrets.token_hex(16)
         opts = dict(job=job, storage=args.storage)
         if args.scope:
@@ -352,4 +395,4 @@ def use_feed(args, images, feed, versions=None):
             opts["id"] = item
         print(f"job={job}",file=sys.stderr,flush=True)
         request(session,action="install" if op=="upgrade" else op,**opts)
-    print(json.dumps(result(args,job),ensure_ascii=False))
+    print(json.dumps(result(target,job),ensure_ascii=False))

@@ -16,22 +16,22 @@ diff --git a/drivers/power/supply/epass_bmc.c b/drivers/power/supply/epass_bmc.c
 +	bool hci_open;
  	struct spi_device *spi;
  	struct power_supply *psy;
-@@ -202,5 +205,6 @@
+@@ -205,5 +208,6 @@
  	u32 epoch = bmc->epoch;
  	bool tcp = op == BMC_CONTROL && length >= 8 && !memcmp(payload, "net-tcp ", 8);
 -	bool file_op = op == BMC_FILE_POLL || op == BMC_FILE_REPLY || tcp;
 +	bool fast = tcp || op == BMC_HCI;
 +	bool file_op = op == BMC_FILE_POLL || op == BMC_FILE_REPLY || fast;
- 	unsigned long deadline = jiffies + msecs_to_jiffies(300);
- 	int ret, attempt;
-@@ -231,5 +235,5 @@
+ 	unsigned long started = jiffies;
+ 	unsigned long deadline = started + msecs_to_jiffies(300);
+@@ -236,5 +240,5 @@
  			if (time_after_eq(jiffies, deadline))
  				break;
 -			if (tcp)
 +			if (fast)
  				usleep_range(150, 300);
  			else
-@@ -837,4 +841,239 @@
+@@ -873,4 +877,239 @@
  }
  
 +/* HCI is packet oriented, including the H4 type byte. The radio is leased to
@@ -271,7 +271,7 @@ diff --git a/drivers/power/supply/epass_bmc.c b/drivers/power/supply/epass_bmc.c
 +
  static int bmc_files_open(struct inode *inode, struct file *file)
  {
-@@ -1433,4 +1672,17 @@
+@@ -1488,4 +1727,17 @@
  	if (ret)
  		return ret;
 +	bmc->hci_dev = (struct miscdevice) {

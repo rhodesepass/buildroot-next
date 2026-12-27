@@ -1,4 +1,5 @@
 #!/bin/sh
+. /usr/sbin/sd-root || exit 1
 #
 # SD 启动: 部署拔卡守护到 tmpfs 并启动。
 # sdwatch 是静态二进制(watch/杀进程/SD ERROR 显示合一), 平时只轮询
@@ -20,7 +21,7 @@ case "$1" in
         ;;
 esac
 
-grep -q 'root=/dev/mmcblk0p2' /proc/cmdline || exit 0
+sd_root || exit 0
 [ -x /usr/sbin/sdwatch ] || exit 0
 
 killall sdwatch 2> /dev/null    # restart 防叠一个守护

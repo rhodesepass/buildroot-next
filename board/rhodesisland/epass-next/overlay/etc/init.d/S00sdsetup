@@ -1,4 +1,5 @@
 #!/bin/sh
+. /usr/sbin/sd-root || exit 1
 #
 # SD 启动首次开机初始化
 #   - rootfs 容器(p2)在线扩容 ext4 到整个分区
@@ -29,24 +30,26 @@ fix_share_size() {
     total=$(cat /sys/block/mmcblk0/size 2> /dev/null)
     start=$(cat /sys/block/mmcblk0/mmcblk0p4/start 2> /dev/null)
     runtime=$(cat /sys/block/mmcblk0/mmcblk0p4/size 2> /dev/null)
-    [ -n "$total" ] && [ -n "$start" ] && [ -n "$runtime" ] || return
+    [ -n "$total" ] && [ -n "$start" ] && [ -n "$runtime" ] || return 1
 
     desired=$((total - start))
     ondisk=$(hexdump -s $SHARE_SIZE_OFF -n 4 -e '1/4 "%u"' "$DISK" 2> /dev/null)
-    [ "$ondisk" = "$desired" ] && return
 
     # 内核运行时大小应已被截断成 desired;若不是,说明不是
     # "镜像 p4 写到上限被截断" 这种情况,不要乱动分区表
     if [ "$runtime" != "$desired" ]; then
         log "share size mismatch (disk=$ondisk runtime=$runtime want=$desired), MBR untouched"
-        return
+        return 1
     fi
+    [ -n "$ondisk" ] && [ "$desired" -gt 0 ] || return 1
+    [ "$ondisk" = "$desired" ] && return 0
+    [ "$ondisk" -gt "$desired" ] || return 1
 
     log "fixing share partition size in MBR: $ondisk -> $desired sectors"
     printf "\\x$(printf %02x $((desired & 255)))\\x$(printf %02x $(((desired >> 8) & 255)))\\x$(printf %02x $(((desired >> 16) & 255)))\\x$(printf %02x $(((desired >> 24) & 255)))" \
         | dd of="$DISK" bs=1 seek=$SHARE_SIZE_OFF count=4 conv=notrunc 2> /dev/null \
         && sync \
-        || log "MBR patch failed"
+        || { log "MBR patch failed"; return 1; }
 }
 
 case "$1" in
@@ -61,7 +64,7 @@ case "$1" in
 esac
 
 # 仅 SD 启动的系统需要处理
-grep -q "root=$ROOT_DEV" /proc/cmdline || exit 0
+sd_root || exit 0
 
 # rootfs 在线扩容到分区大小(已是全尺寸时 resize2fs 为空操作)
 if command -v resize2fs > /dev/null 2>&1; then
@@ -75,7 +78,7 @@ fi
 # 注意: 未开 CONFIG_FEATURE_BLKID_TYPE 时 busybox blkid 不打印 TYPE=,
 # 但仍会打印 LABEL=/UUID=,不能只靠 TYPE= 判断
 if [ -b "$SHARE_DEV" ]; then
-    fix_share_size
+    fix_share_size || exit 1
     if ! blkid "$SHARE_DEV" 2> /dev/null | grep -qE 'TYPE=|UUID=|LABEL='; then
         log "formatting $SHARE_DEV as FAT"
         mkfs.vfat -n SHARE "$SHARE_DEV" > /dev/null 2>&1 || log "mkfs.vfat $SHARE_DEV failed"
