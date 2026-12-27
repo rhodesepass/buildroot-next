@@ -5,9 +5,11 @@
 ################################################################################
 
 # Pin the eprv branch. F1C uses master in the same repository.
-EPASS_APPLICATIONS_VERSION = 085bcfce99af04aefa190677e47aa862b4fd83fa
+EPASS_APPLICATIONS_VERSION = 65f8bf72f3b23bb754f749cd1d2a7e37e6bfd188
 EPASS_APPLICATIONS_SITE = $(call github,rhodesepass,epass-applications,$(EPASS_APPLICATIONS_VERSION))
 EPASS_APPLICATIONS_DEPENDENCIES = \
+	ca-certificates \
+	epass-crypto \
 	dosfstools \
 	e2fsprogs \
 	epass-fonts \
@@ -24,6 +26,7 @@ EPASS_APPLICATIONS_DEPENDENCIES = \
 EPASS_APPLICATIONS_CONF_OPTS = \
 	-DBUILD_SHARED_LIBS=OFF \
 	-DEPASS_PLATFORM=d1s \
+	-DEPNETWORK_TLS=ON \
 	-DEPASS_REMOTE_DISPLAY_ENTRY=$(if $(BR2_PACKAGE_EPASS_REMOTE_DISP),ON,OFF) \
 	--fresh
 
@@ -37,6 +40,8 @@ define EPASS_APPLICATIONS_INSTALL_STAGING_CMDS
 endef
 
 define EPASS_APPLICATIONS_INSTALL_TARGET_CMDS
+	DESTDIR=$(TARGET_DIR) $(BR2_CMAKE) \
+		--install $(@D) --prefix /usr --component epnetwork_service
 	$(RM) -r $(TARGET_DIR)/app
 	DESTDIR=$(TARGET_DIR) $(BR2_CMAKE) \
 		--install $(@D) \
