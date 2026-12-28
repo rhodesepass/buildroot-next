@@ -4,7 +4,7 @@
 #
 ################################################################################
 
-CH32_TOUCH_FIRMWARE_VERSION = 8392a86e17cda5f234c88f25a40586e5b96ffa99
+CH32_TOUCH_FIRMWARE_VERSION = 4584b4fa94f321c6112be068ccff6c9d55cce950
 CH32_TOUCH_FIRMWARE_SITE = ssh://git@github.com/rhodesepass/tp_fw.git
 CH32_TOUCH_FIRMWARE_SITE_METHOD = git
 CH32_TOUCH_FIRMWARE_LICENSE = WCH (SDK), Proprietary (touch library and application)
