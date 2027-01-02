@@ -27,6 +27,8 @@ def add_parser(commands):
     parser.add_argument("--scope", choices=("system","app"), help="限定系统包或用户应用")
     parser.add_argument("--allow-downgrade", action="store_true", help="允许安装明确选择的较低版本")
     parser.add_argument("--release", help="仓库中的固件发布版本")
+    parser.add_argument("--changelog", action="append", metavar="目标=文件",
+                        help="repository 更新日志，目标为 firmware 或完整包名，可重复指定")
     parser.add_argument("--channel", default="stable", help="仓库渠道")
     parser.add_argument("--serial")
     parser.add_argument("--timeout", type=float, default=120)

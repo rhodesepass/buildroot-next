@@ -52,6 +52,21 @@ class RepositoryTest(unittest.TestCase):
             self.add("1-r3", b"test3")
         self.assertEqual(manifest,json.loads((self.output/"manifest.json").read_bytes()))
 
+    def test_changelog_is_scoped_and_preserved(self):
+        path = self.root / "changes.md"
+        path.write_text("第一行\n- 第二行\n")
+        self.args.changelog = [f"epass-display={path}"]
+        doc = self.add("1-r1", b"first")
+        self.assertEqual(doc["packages"][0]["releases"][0]["changelog"], "第一行\n- 第二行")
+        self.args.changelog = None
+        self.assertEqual(self.add("1-r1", b"first"), doc)
+        for key, text in [("firmware", "错配"), ("epass-display", " "), ("epass-display", "长"*4097)]:
+            path.write_text(text)
+            self.args.changelog = [f"{key}={path}"]
+            with self.assertRaises(ValueError):
+                self.add("1-r2", b"next")
+        self.assertEqual(json.loads((self.output/"manifest.json").read_bytes()), doc)
+
     def test_invalid_scope(self):
         self.args.scope = "app"
         with self.assertRaises(ValueError):
@@ -119,13 +134,19 @@ class RepositoryTest(unittest.TestCase):
             self.args.release = version
             repo.export(self.args,self.root)
         emit("1.9")
+        notes = self.root / "firmware.md"
+        notes.write_text("升级 BMC 分区")
+        self.args.changelog = [f"firmware={notes}"]
         emit("1.10")
+        self.args.changelog = None
         with self.assertRaises(ValueError):
             emit("2",True)
         with self.assertRaisesRegex(ValueError, "eppk"):
             emit("2", extra=True)
         history=json.loads((self.output/"manifest.json").read_bytes())["firmware"]
         self.assertEqual([r["version"] for r in history],["1.10","1.9"])
+        self.assertEqual(history[0]["changelog"], "升级 BMC 分区")
+        self.assertNotIn("changelog", history[1])
         self.assertTrue(all(set(r["targets"])=={"boot","rootfs","bmc"} for r in history))
         self.assertTrue(all("bmc_layout" not in r and "bmc_bytes" not in r for r in history))
         fields = dict(bmc_layout=2,bmc_bytes=len(esp_firmware(marker=b"EPN-LAY2")))

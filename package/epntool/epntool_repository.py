@@ -56,10 +56,25 @@ def icon(root, pkg, row):
         return put(root, "icons", "png", out.getvalue())
 
 
+def read_changelogs(specs):
+    notes = {}
+    for spec in specs or ():
+        key, sep, path = spec.partition("=")
+        if not sep or not path or not key or key in notes:
+            raise ValueError("请为每个目标指定一次 --changelog 目标=文件")
+        text = Path(path).read_text(encoding="utf-8-sig").strip()
+        if not text or len(text) > 4096:
+            raise ValueError(f"{key} 更新日志应为 1 到 4096 个字符")
+        notes[key] = text
+    return notes
+
+
 def add_version(versions, entry, order):
     order(entry["version"])
     for existing in versions:
         if existing["version"] == entry["version"] and overlap(existing["compatibility"], entry["compatibility"]):
+            if "changelog" in existing and "changelog" not in entry:
+                entry = dict(entry, changelog=existing["changelog"])
             if existing != entry:
                 raise ValueError(f"版本 {entry['version']} 已存在且内容不同，请提高版本或修订号")
             return
@@ -78,7 +93,7 @@ def verify_package(pkg, row):
         raise ValueError(f"包头与兼容条件不匹配：{pkg.name}")
 
 
-def add_firmware(root, manifest, archive, version):
+def add_firmware(root, manifest, archive, version, changelog=None):
     from epntool_packages import bmc_release_fields, release_catalog, verify_system_images
     if not version or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
         raise ValueError("请用 --release 指定数字发布版本，例如 2026.12.13.1")
@@ -106,6 +121,8 @@ def add_firmware(root, manifest, archive, version):
                    linux=data.get("linux_version", ""), bmc=data.get("esp_firmware", {}).get("version", ""),
                    touch=data.get("touch_firmware", {}).get("firmware_version", ""), targets=targets,
                    **bmc_release_fields(z, data), artifact=put(root, "firmware", "zip", payload))
+    if changelog:
+        row["changelog"] = changelog
     add_version(manifest["firmware"], row, lambda v: tuple(map(int, v.split("."))))
 
 
@@ -126,6 +143,7 @@ def export(args, images):
 
 def _export_locked(args, images, root):
     from epntool_packages import bundle, feed_items
+    notes = read_changelogs(getattr(args, "changelog", None))
     path = root / "manifest.json"
     header = dict(schema=SCHEMA, channel=args.channel)
     doc = json.loads(path.read_bytes()) if path.exists() else dict(header, packages=[], firmware=[])
@@ -134,7 +152,7 @@ def _export_locked(args, images, root):
     if args.feed and args.feed.is_file():
         if args.scope:
             raise ValueError("导入固件 ZIP 时无需指定包范围")
-        add_firmware(root, doc, args.feed, args.release)
+        add_firmware(root, doc, args.feed, args.release, notes.pop("firmware", None))
     else:
         if args.feed and not args.scope:
             raise ValueError("单独导入目录需要指定 --scope system 或 app")
@@ -160,6 +178,8 @@ def _export_locked(args, images, root):
                 entry = {k: row[k] for k in ("name", "description", "version", "app_ver", "compatibility",
                                               "sd", "extensions", "type") if k in row}
                 entry["artifact"] = put(root, "packages", "eppk", pkg.read_bytes())
+                if row["package"] in notes:
+                    entry["changelog"] = notes.pop(row["package"])
                 thumb = icon(root, pkg, row)
                 if thumb:
                     entry["icon"] = thumb
@@ -168,7 +188,9 @@ def _export_locked(args, images, root):
             with tempfile.TemporaryDirectory() as work:
                 archive = Path(work) / "system.zip"
                 bundle(images, archive)
-                add_firmware(root, doc, archive, args.release)
+                add_firmware(root, doc, archive, args.release, notes.pop("firmware", None))
+    if notes:
+        raise ValueError("未导入更新日志对应的目标：" + ", ".join(notes))
     doc["packages"].sort(key=lambda item: (item["scope"], item["package"]))
     with tempfile.NamedTemporaryFile(dir=root, delete=False, mode="w", encoding="utf-8") as tmp:
         json.dump(doc, tmp, ensure_ascii=False, indent=2)
